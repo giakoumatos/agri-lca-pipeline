@@ -1,0 +1,50 @@
+# Words the comment spelling check (meta_model/comment_checks.py) accepts
+# beyond the English dictionary, the Master Data's names and each dataset's
+# own names.  One word per line, lower case; a line starting with # is a note.
+# Add a word here when a correct term of the trade is flagged.
+
+# ecoinvent and LCA
+ecoinvent
+ecoquery
+dataset
+datasets
+lognormal
+pedigree
+multifunctionality
+regionalised
+regionalized
+unallocated
+biogenic
+biogene
+
+# agriculture
+rainfed
+fertigation
+phytosanitary
+intercropping
+intercropped
+multinutrient
+mouldboard
+agrochemical
+agrochemicals
+agroforestry
+monoculture
+cryptogams
+pulverisation
+pulverisations
+wheatgrass
+
+# livestock and fibre
+liveweight
+liveweights
+rangeland
+rangelands
+dehairing
+dzud
+
+# statistics and data sources written in lower case
+eurostat
+faostat
+comtrade
+ismea
+istat

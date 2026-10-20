@@ -36,13 +36,13 @@ What a dataset must link to: real ecoinvent ids and names, never made up
 | `…_olcapest_cache.pkl` | A cache of the tool, rebuilt automatically when the tool is newer — delete it to force a reload | OLCApest |
 | `fo_geography_map.csv` | Which field-operation geography each crop geography uses (updated by Agri Diesel) | Agri Diesel |
 | `price_converter_model.json` | Exchange rates and deflators to convert a price to EUR2005 (from the checkdataset skill) | meta model |
+| `emission_models.json` | The emission models each project uses: irrigation efficiencies and water balance, a crop's irrigation technique, spraying water, the nitrogen and phosphorus values its datasets do not show, and whether those corrections apply automatically. Not verified models, so set per project; a project not listed keeps every check but gets no computed amounts — copy a block under its name to give it models | meta model (input_outputs) |
 
 ## review/ — the review
 
 | File | What it holds | Used by |
 |---|---|---|
 | `agri_internal_review_checklist.xlsx` | The team's internal review checklist (Checks, agri related checks). "MD" in it is Master Data | the review workbook |
-| `meta_model_decisions.json` | Every answer the meta model remembers and reuses: the same issue is never asked twice, in any project. Delete an entry to be asked again | meta model |
 
 The remembered decisions are team knowledge, shared by every project, which is
 why they live here and not among the outputs: clearing `output/` must not

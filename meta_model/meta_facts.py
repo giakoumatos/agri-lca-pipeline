@@ -236,14 +236,25 @@ def cross_field_checks(row, exchanges, families=None) -> list:
             out.append(('activityName', row.get('activityName'), 'no irrigation input',
                         'name says non irrigated, the inventory irrigates', 'WARNING',
                         'The name says non irrigated, but an exchange buys irrigation.', ROW_REGIME))
+        land_flows = sorted({n for n in names if re.match(r'(occupation|transformation)', n, re.I)
+                             and 'irrigated' in n.lower()})
         land = {('non-irrigated' if 'non-irrigated' in n.lower() else 'irrigated')
-                for n in names if re.match(r'(occupation|transformation)', n, re.I)
-                and 'irrigated' in n.lower()}
+                for n in land_flows}
         if land and land != {named}:
-            out.append(('activityName', row.get('activityName'), f'{named} land use',
+            # The flows the name's regime calls for, where Master Data has them.
+            import skill_checks
+            known = {k.split('|', 1)[0] for k in skill_checks.master_data().get('elementary', {})}
+            swap = (lambda n: re.sub(r'\bnon-irrigated\b', 'irrigated', n)) if named == 'irrigated' \
+                else (lambda n: re.sub(r'(?<!non-)\birrigated\b', 'non-irrigated', n))
+            right = [f'{n} -> {swap(n)}' for n in land_flows
+                     if swap(n) != n and (not known or swap(n) in known)]
+            out.append(('activityName', row.get('activityName'),
+                        '; '.join(right) if right else f'{named} land use',
                         'land-use flows contradict the water regime', 'WARNING',
                         f'The name says {named}, the land-use flows are '
-                        f'{" and ".join(sorted(land))}.', ROW_REGIME))
+                        f'{" and ".join(sorted(land))}.'
+                        + (' The flows of the named regime are given -- or the name is the '
+                           'one to correct.' if right else ''), ROW_REGIME))
 
     # Organic production with synthetic nitrogen, which organic rules exclude.
     if str(named_facts.get('production_system') or '').lower() == 'organic':

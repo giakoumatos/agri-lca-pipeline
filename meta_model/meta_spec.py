@@ -579,6 +579,109 @@ def replace_crop_word(text, wrong_crop: str, own_crop: str) -> str:
     return pattern.sub(swap, body)
 
 
+# Where another crop's name belongs in a dataset's text: the crop before this
+# one, a comparison, a cover crop -- or "lime" the soil improver.  Such a
+# mention is not a template left unadapted, and swapping it would break the
+# sentence, so it stays a proposal for you to look at.
+_LEGITIMATE_CROP_CONTEXT = re.compile(
+    r'\b(?:previous|preceding|prior|former|rotation|rotated|rotational|intercrop\w*|'
+    r'cover crop|catch crop|green manure|compared|comparison|instead of|unlike|than|'
+    r'replac\w*|substitut\w*)\b', re.IGNORECASE)
+_LIMING = re.compile(r'\b(?:liming|agricultural lime|quicklime|slaked lime|lime(?:stone)?\s+'
+                     r'(?:application|fertili[sz]\w*|spread\w*|dose|amendment|calcium)|'
+                     r'(?:applied|applying|spread\w*|apply)\s+lime)\b', re.IGNORECASE)
+
+
+# A crop named as a rotation partner: an item of the list right after a
+# sequence word -- "then followed often by maize, or wheat", "It can
+# befollowed by maize or cassava or a fallow", "comes after wheat", "preceded
+# by barley".  Only a whole item counts: "followed by full production
+# clementine grove management" names no partner, it is a template copied
+# from a clementine dataset.
+_SEQUENCE = re.compile(r'follow\w*\s+(?:\w+\s+){0,2}?by\b|succeeded\s+by\b|preceded\s+by\b|'
+                       r'\b(?:comes?|grown|planted|sown|cultivated)\s+(?:\w+ly\s+)?(?:after|before)\b|'
+                       r'\b(?:after|before)\b', re.IGNORECASE)
+_LIST_SEPARATOR = re.compile(r',|/|;|\bor\b|\band\b|\bnor\b', re.IGNORECASE)
+
+
+def is_rotation_partner(body: str, crop: str) -> bool:
+    names = {crop.lower(), crop.lower() + 's', crop.lower() + 'es'}
+    for match in _SEQUENCE.finditer(body):
+        tail = re.split(r'[.;\n]', body[match.end():match.end() + 120], maxsplit=1)[0]
+        for item in _LIST_SEPARATOR.split(tail):
+            item = re.sub(r'^\s*(?:(?:often|usually|mostly|sometimes|also|either)\s+)*'
+                          r'(?:(?:the|a|an)\s+)?', '', item).strip(' .()').lower()
+            if item in names:
+                return True
+    return False
+
+
+def crop_mention_is_legitimate(text, crop: str) -> bool:
+    """True when another crop's name in the text may be meant there: a crop
+    of the rotation (an item listed after "followed by", "after", "before"),
+    beside a rotation or comparison word, or "lime" the soil improver."""
+    body = str(text or '')
+    if crop.lower() == 'lime' and _LIMING.search(body):
+        return True
+    if is_rotation_partner(body, crop):
+        return True
+    for match in re.finditer(r'\b' + re.escape(crop) + r's?\b', body, re.IGNORECASE):
+        window = body[max(0, match.start() - 60):match.end() + 30]
+        if _LEGITIMATE_CROP_CONTEXT.search(window):
+            return True
+    return False
+
+
+def lists_crop_twice(text, crop: str) -> bool:
+    """"soybean, or soybean": the same crop twice in one list -- what replacing
+    a rotation partner by the dataset's own crop makes."""
+    word = re.escape(crop) + r'(?:s|es)?'
+    return bool(re.search(rf'\b{word}\b\s*(?:,|/|\bor\b|\band\b)\s*(?:(?:or|and)\s+)?\b{word}\b',
+                          str(text or ''), re.IGNORECASE))
+
+
+# "the activity ends with soybean harvest": the dataset's own end sentence,
+# only its opening not the standard one.
+_OWN_END = re.compile(r'^\s*(?:(?:the|this)\s+)?(?:activity|process|dataset)\s+'
+                      r'(?:ends?|stops?|finish(?:es)?)\b\s*(?P<rest>.*)$', re.IGNORECASE | re.DOTALL)
+_END_SENTENCE = re.compile(r'\b(?:the|this)\s+(?:activity|process)\s+(?:ends?|stops?|finish(?:es)?)\b',
+                           re.IGNORECASE)
+
+
+def end_sentence_count(text) -> int:
+    """How many sentences of the text say where the activity ends."""
+    return len(_END_SENTENCE.findall(str(text or '')))
+
+
+# The opening a run builds when a text says nowhere where the activity ends.
+_BUILT_END = re.compile(r'^This activity ends after the harvesting of\b', re.IGNORECASE)
+
+
+def included_end_reformat(text, built_opening: str = '') -> str:
+    """The end text opening with the dataset's own end sentence -- wherever it
+    stood, in the standard form "This activity ends ..." -- and the rest of
+    it as it was; '' when the text has no end sentence of its own.  A built
+    opening an earlier run put in front of it ("This activity ends after the
+    harvesting of the soybean.", or `built_opening`) is taken out again."""
+    # Split before any letter after a stop and space -- "... soybean. the
+    # activity ends" -- and before a capital right after one -- "fertilisation.This".
+    body = ' '.join(str(text or '').split())
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])(?:\s+(?=[A-Za-z])|(?=[A-Z][a-z]))', body)
+                 if s.strip()]
+    built = built_opening.strip().rstrip('.').lower()
+
+    def is_built(sentence):
+        return sentence.rstrip('.').lower() == built or bool(_BUILT_END.match(sentence))
+
+    own = [s for s in sentences if _OWN_END.match(s) and not is_built(s)]
+    if not own:
+        return ''
+    match = _OWN_END.match(own[0])
+    first = 'This activity ends ' + match.group('rest').strip().rstrip('.') + '.'
+    rest = [s for s in sentences if s is not own[0] and not (is_built(s) and _OWN_END.match(s))]
+    return ' '.join([first] + [s if s.endswith(('.', '!', '?')) else s + '.' for s in rest])
+
+
 # Compass and landform words take an article in prose -- "in the south", not
 # "in south" -- while a place name does not: "in Andalusia".  Generated text
 # has to read like the hand-written text it sits beside.

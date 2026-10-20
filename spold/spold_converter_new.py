@@ -17,11 +17,12 @@ PIPELINE POSITION:
     it rewrites them from the workbooks as they stand.
 
 Author: Andreas Giakoumatos
-Last Updated: 2026-07-29
+Last Updated: 2026-10-19
 """
 
 import os
 import sys
+import collections
 import json
 import math
 import uuid as _uuid_mod
@@ -43,6 +44,8 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 while not os.path.isfile(os.path.join(_ROOT, 'config_new_datasets.py')):
     _ROOT = os.path.dirname(_ROOT)
 sys.path.insert(0, _ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import spold_template
 from config_new_datasets import (
     AGRI_DIESEL_OUTPUT_FILE as INPUT_FILEPATH,
     SPOLD_OUTPUT_DIR,
@@ -157,8 +160,10 @@ def save_inconsistency_report(output_dir: str) -> str | None:
     """Write every logged inconsistency to one Excel file, MERGED with
     whatever is already there -- a later single-file run must never destroy
     a prior full-batch report. Returns the path, or None if nothing was
-    logged and no report already existed."""
-    path = os.path.join(output_dir, 'master_data_inconsistencies.xlsx')
+    logged and no report already existed.  In the project's review folder,
+    apart from the datasets."""
+    from config_new_datasets import review_dir
+    path = os.path.join(review_dir(output_dir), 'master_data_inconsistencies.xlsx')
     new_df = pd.DataFrame(_INCONSISTENCY_LOG)
     if os.path.isfile(path):
         try:
@@ -170,6 +175,7 @@ def save_inconsistency_report(output_dir: str) -> str | None:
         combined = new_df
     if combined.empty:
         return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     key_cols = [c for c in ['type', 'activityName', 'name', 'compartment', 'subcompartment']
                 if c in combined.columns]
     if key_cols:
@@ -450,7 +456,7 @@ def _uncertainty_xml(row, indent: str = '        ', col_prefix: str = '', elem_n
     return ''.join(lines)
 
 
-def _exchange_xml(row, act_name: str = '', prop_rows=None) -> str:
+def _exchange_xml(row, act_name: str = '', prop_rows=None, occurrence: int = 0) -> str:
     """Serialize one exchange row to EcoSpold2 XML."""
     tag, grp_num, is_output = _group_tag(row)
     amount    = _safe(row.get('amount'), '0')
@@ -491,7 +497,11 @@ def _exchange_xml(row, act_name: str = '', prop_rows=None) -> str:
     # a duplicate and "fixes" by renaming variables (the actual root cause
     # of the "Fixed Duplicate Variable Names" dialog, not the blank
     # variableName itself).
-    ex_id     = _gen_uuid(f'ex:{act_name}:{name_raw}:{unit_raw}:{grp_num}:{comp_for_lookup}:{sub_for_lookup}')
+    # The same flow entered twice in the same place (two rows of one input)
+    # is two exchanges: each further one is told apart by its occurrence, or
+    # the two would share one id -- a duplicate key ecoEditor rejects.
+    ex_id     = _gen_uuid(f'ex:{act_name}:{name_raw}:{unit_raw}:{grp_num}:{comp_for_lookup}:{sub_for_lookup}'
+                          + (f':{occurrence}' if occurrence else ''))
     real_uid  = _safe(row.get('unitId', ''))
     uid       = real_uid if real_uid else _unit_id(unit_raw, act_name, _safe(row.get('geography', '')))
     real_iex  = _safe(row.get('intermediateExchangeId', ''))
@@ -802,9 +812,6 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
     synonyms = _safe(meta.get('synonyms'))
     if synonyms:
         xml += f'        <synonym xml:lang="en">{_esc(synonyms)}</synonym>\n'
-    tags = _safe(meta.get('tags'))
-    if tags:
-        xml += f'        <tag>{_esc(tags)}</tag>\n'
     if incl_start:
         xml += f'        <includedActivitiesStart xml:lang="en">{_esc(incl_start)}</includedActivitiesStart>\n'
     if incl_end:
@@ -818,6 +825,10 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
         xml += '        <generalComment>\n'
         xml += _text_paragraphs(gen_comment, '          ')
         xml += '        </generalComment>\n'
+    # TActivity is a sequence: tags come last, after the general comment.
+    tags = _safe(meta.get('tags'))
+    if tags:
+        xml += f'        <tag>{_esc(tags)}</tag>\n'
     xml += '      </activity>\n'
 
     # <classification> from ISIC column -- use the real, already-recognized
@@ -894,12 +905,26 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
     ordered_exchanges = pd.concat([exchanges[~_is_elem], exchanges[_is_elem]])
 
     used_custom_flows = {}  # intermediateExchangeId -> (name, unitName, entry)
+    seen_exchanges = collections.Counter()
     for _, row in ordered_exchanges.iterrows():
         exc_name  = _safe(row.get('name', ''))
         exc_group = _safe(row.get('group', ''))
         exc_comp  = _safe(row.get('compartment', ''))
         exc_sub   = _safe(row.get('subcompartment', ''))
+        place = (exc_name, _safe(row.get('unitName', '')), exc_group, exc_comp, exc_sub)
+        occurrence = seen_exchanges[place]
+        seen_exchanges[place] += 1
         exc_iex_id = _safe(row.get('intermediateExchangeId', ''))
+        # A declared custom flow is found by its id on the row -- or, a row
+        # without one, by its name, as _exchange_xml finds it: either way the
+        # exchange ships the custom id, so it must be declared, or ecoEditor
+        # rejects it as non-ecoinvent master data.
+        if exc_iex_id not in _CUSTOM_FLOWS_BY_IEX_ID:
+            by_name = (_CUSTOM_FLOWS_BY_NAME.get(exc_name.strip().lower())
+                       or _CUSTOM_FLOWS_BY_NAME.get(exc_name.strip().lower()
+                                                    .replace('diesel used in, ', 'diesel used in ', 1)))
+            if by_name and by_name.get('intermediateExchangeId') in _CUSTOM_FLOWS_BY_IEX_ID:
+                exc_iex_id = by_name['intermediateExchangeId']
         if exc_iex_id in _CUSTOM_FLOWS_BY_IEX_ID:
             used_custom_flows[exc_iex_id] = (exc_name, _safe(row.get('unitName', '')),
                                               _CUSTOM_FLOWS_BY_IEX_ID[exc_iex_id])
@@ -913,7 +938,7 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
             prop_rows = properties_df[prop_mask]
         else:
             prop_rows = pd.DataFrame()
-        xml += _exchange_xml(row, act_name, prop_rows)
+        xml += _exchange_xml(row, act_name, prop_rows, occurrence)
 
     xml += '    </flowData>\n'
 
@@ -1223,6 +1248,15 @@ def main(_input_path=None, _output_dir=None, _stem=None):
                      if not properties_df.empty else pd.DataFrame())
 
         spold_xml = _build_spold(act_meta, act_exch, review_df, act_props)
+        # A dataset that came in as a .spold is written from the provider's
+        # own file, changed only where the workbook differs: its ids, Master
+        # Data references and declarations are ones ecoEditor accepts.
+        template = spold_template.find_template(_output_dir, act_meta.get('activityId'))
+        if template is not None:
+            spold_xml, counts = spold_template.merge(template, spold_xml)
+            print(f"  From the provider's {os.path.basename(template[0])}: "
+                  f"activity {counts['activity']}, {counts['kept']} exchange(s) kept, "
+                  f"{counts['added']} added, {counts['dropped']} dropped")
 
         if len(activities) == 1:
             fname = _stem + '.spold'

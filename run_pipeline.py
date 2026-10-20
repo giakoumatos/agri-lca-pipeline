@@ -12,7 +12,7 @@ The whole chain for new datasets, in one run:
   meta model, checks    the rows the models added are corrected too, every
                         checklist check runs (both review skills), and the
                         project's review workbook is written:
-                        output/<project>/<project> review.xlsx
+                        output/<project>/review/<project> review.xlsx
   verify                is every workbook complete, and its .spold current?
 
 Every save rewrites that dataset's .spold, so the output is always converted.
@@ -104,7 +104,8 @@ def main() -> int:
             from config_new_datasets import save_fingerprints
             save_fingerprints(project, files)
 
-    review = os.path.join(HERE, 'output', project, f'{project} review.xlsx')
+    from config_new_datasets import review_dir
+    review = os.path.join(review_dir(os.path.join(HERE, 'output', project)), f'{project} review.xlsx')
     if os.path.isfile(review):
         print(f"\n  Review workbook: {review}")
         print("  Answer in its Action_list (one answer covers every dataset on a row),")

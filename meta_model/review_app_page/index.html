@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review</title>
+<link rel="stylesheet" href="/static/app.css">
+<!-- The review window's page: served by meta_model/review_app.py, which does the work. -->
+</head>
+<body>
+<header class="appbar">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">R</div>
+    <div class="brand-text"><div class="t" id="app-title">Review</div><div class="s" id="app-sub">Starting...</div></div>
+  </div>
+  <nav class="tabs" id="tabs" aria-label="Views">
+    <button type="button" data-view="review">Review <span class="count" id="review-count" hidden></span></button>
+    <button type="button" data-view="report">Report</button>
+  </nav>
+  <div class="bar-right">
+    <button type="button" class="btn ghost" id="log-toggle" title="Everything printed while the window is open">Activity</button>
+    <button type="button" class="btn ghost" id="theme" title="Switch light / dark">Theme</button>
+  </div>
+</header>
+<main class="views">
+  <section class="view" id="view-review" aria-label="Review"></section>
+  <section class="view" id="view-report" aria-label="Report" hidden></section>
+</main>
+<aside class="drawer" id="drawer" hidden aria-label="Activity">
+  <div class="drawer-h"><b>Activity</b><span class="muted">everything printed while the window is open</span>
+    <button type="button" class="btn small ghost" id="drawer-close">Close</button></div>
+  <div class="log" id="drawer-log"></div>
+</aside>
+<div id="modal-root"></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

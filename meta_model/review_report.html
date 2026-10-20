@@ -1,0 +1,1095 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__REVIEW_TITLE__</title>
+<!--
+  The review page: written by meta_model/review_html.py from the project's
+  review workbook, which stays the record.  Self-contained -- no network --
+  so it opens anywhere and can be attached to an email.
+-->
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f4f5f7; --surface: #ffffff; --surface-2: #f8f9fb; --sunken: #eef0f3;
+  --border: #e1e4e9; --border-strong: #cbd1d9;
+  --text: #191c20; --muted: #5a6370; --faint: #8a929e;
+  --accent: #0d7468; --accent-strong: #095a51; --accent-soft: #e2f2ef; --on-accent: #ffffff;
+  --critical: #b42318; --critical-bg: #fde6e3;
+  --high: #b54708;     --high-bg: #fdeedb;
+  --verify: #0b6b85;   --verify-bg: #dff1f6;
+  --medium: #8f6200;   --medium-bg: #fff2cf;
+  --decision: #3538cd; --decision-bg: #e7e8fd;
+  --low: #5a6370;      --low-bg: #edeff2;
+  --ok: #18794e;       --ok-bg: #dff3e8;
+  --corrected: #175cd3; --corrected-bg: #e2ecfd;
+  --info: #5a6370;     --info-bg: #eceef1;
+  --ins-bg: #ccf2d9; --ins-text: #0c4a22; --del-bg: #fddcd9; --del-text: #8a1c15;
+  --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 1px 3px rgba(16, 24, 40, .07);
+  --radius: 10px;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0e1115; --surface: #161a20; --surface-2: #1b2028; --sunken: #12161b;
+    --border: #2a313b; --border-strong: #3a4350;
+    --text: #e5e8ec; --muted: #a3acb8; --faint: #7a8493;
+    --accent: #3bbfae; --accent-strong: #66d3c4; --accent-soft: #12302c; --on-accent: #06201c;
+    --critical: #ff8f85; --critical-bg: #3b1613;
+    --high: #ffb36b;     --high-bg: #3a2410;
+    --verify: #72d1ea;   --verify-bg: #0e2c35;
+    --medium: #ffd36b;   --medium-bg: #36290b;
+    --decision: #a9acff; --decision-bg: #23244c;
+    --low: #a3acb8;      --low-bg: #242a33;
+    --ok: #6fdc98;       --ok-bg: #0f2d1d;
+    --corrected: #8ab8ff; --corrected-bg: #142949;
+    --info: #a3acb8;     --info-bg: #222831;
+    --ins-bg: #14432a; --ins-text: #b6f3cb; --del-bg: #4d1b17; --del-text: #ffc0b8;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e1115; --surface: #161a20; --surface-2: #1b2028; --sunken: #12161b;
+  --border: #2a313b; --border-strong: #3a4350;
+  --text: #e5e8ec; --muted: #a3acb8; --faint: #7a8493;
+  --accent: #3bbfae; --accent-strong: #66d3c4; --accent-soft: #12302c; --on-accent: #06201c;
+  --critical: #ff8f85; --critical-bg: #3b1613;
+  --high: #ffb36b;     --high-bg: #3a2410;
+  --verify: #72d1ea;   --verify-bg: #0e2c35;
+  --medium: #ffd36b;   --medium-bg: #36290b;
+  --decision: #a9acff; --decision-bg: #23244c;
+  --low: #a3acb8;      --low-bg: #242a33;
+  --ok: #6fdc98;       --ok-bg: #0f2d1d;
+  --corrected: #8ab8ff; --corrected-bg: #142949;
+  --info: #a3acb8;     --info-bg: #222831;
+  --ins-bg: #14432a; --ins-text: #b6f3cb; --del-bg: #4d1b17; --del-text: #ffc0b8;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--text); font: 14px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--accent); }
+
+/* ── header ─────────────────────────────────────────────── */
+.top {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 320px; }
+.mark {
+  width: 34px; height: 34px; border-radius: 9px; flex: none;
+  display: grid; place-items: center; background: var(--accent); color: var(--on-accent);
+  font-weight: 700; font-size: 15px; letter-spacing: -.02em;
+}
+.brand h1 { font-size: 17px; line-height: 1.25; margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+.brand .sub { color: var(--muted); font-size: 12.5px; }
+.tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.search {
+  width: 240px; max-width: 100%; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--surface-2);
+}
+.search:focus, select:focus, .btn:focus-visible, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+select.ds {
+  max-width: 280px; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--surface-2);
+}
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px;
+  border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface);
+  cursor: pointer; white-space: nowrap;
+}
+.btn:hover { background: var(--surface-2); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.btn.small { padding: 3px 9px; font-size: 12.5px; }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--accent); }
+.btn.ghost:hover { background: var(--accent-soft); }
+
+/* ── layout ─────────────────────────────────────────────── */
+.layout { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 0; min-height: calc(100vh - 60px); }
+nav.side {
+  position: sticky; top: 59px; align-self: start; max-height: calc(100vh - 59px); overflow: auto;
+  padding: 16px 10px 24px; border-right: 1px solid var(--border);
+}
+.side .group { font-size: 11px; font-weight: 650; color: var(--faint); text-transform: uppercase;
+  letter-spacing: .06em; padding: 14px 10px 6px; }
+.side a {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px;
+  color: var(--text); text-decoration: none; font-size: 13.5px;
+}
+.side a:hover { background: var(--sunken); }
+.side a.on { background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
+.side a .n { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.side a.on .n { color: var(--accent-strong); }
+main { padding: 22px 28px 60px; min-width: 0; }
+.section-head { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.section-head h2 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+.section-head .lead { color: var(--muted); font-size: 13px; flex-basis: 100%; margin-top: 2px; }
+.section-head .right { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.filter-note {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent-strong); font-size: 12.5px;
+}
+.filter-note button { border: 0; background: transparent; cursor: pointer; color: inherit; padding: 0 6px; font-size: 14px; }
+
+/* ── cards and tiles ────────────────────────────────────── */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+.card + .card { margin-top: 14px; }
+.card .card-h { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.card .card-h h3 { margin: 0; font-size: 14.5px; font-weight: 650; }
+.card .card-b { padding: 14px 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); }
+.tile .k { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+.tile .v { font-size: 28px; font-weight: 650; line-height: 1.2; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.tile .s { font-size: 12.5px; color: var(--muted); }
+.tile.wide { grid-column: span 2; }
+.bar { display: flex; height: 10px; border-radius: 99px; overflow: hidden; background: var(--sunken); margin: 10px 0 8px; }
+.bar span { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; color: var(--muted); }
+.legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; vertical-align: 0; }
+.sevrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+/* ── pills ──────────────────────────────────────────────── */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 99px;
+  font-size: 12px; font-weight: 600; white-space: nowrap; line-height: 1.6;
+  background: var(--info-bg); color: var(--info);
+}
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }
+.pill.plain::before { display: none; }
+.tone-critical { background: var(--critical-bg); color: var(--critical); }
+.tone-high { background: var(--high-bg); color: var(--high); }
+.tone-verify { background: var(--verify-bg); color: var(--verify); }
+.tone-medium { background: var(--medium-bg); color: var(--medium); }
+.tone-decision { background: var(--decision-bg); color: var(--decision); }
+.tone-low, .tone-neutral, .tone-info { background: var(--info-bg); color: var(--info); }
+.tone-ok { background: var(--ok-bg); color: var(--ok); }
+.tone-corrected { background: var(--corrected-bg); color: var(--corrected); }
+.dot-critical { background: var(--critical); } .dot-high { background: var(--high); }
+.dot-verify { background: var(--verify); } .dot-medium { background: var(--medium); }
+.dot-decision { background: var(--decision); } .dot-low { background: var(--low); }
+.dot-ok { background: var(--ok); } .dot-corrected { background: var(--corrected); }
+.dot-info, .dot-neutral { background: var(--border-strong); }
+.tag { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; background: var(--sunken); color: var(--muted); border: 1px solid var(--border); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 99px; cursor: pointer;
+  border: 1px solid var(--border-strong); background: var(--surface); font-size: 12.5px;
+}
+.chip .c { color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.chip.on .c { color: inherit; opacity: .85; }
+.dschip { display: inline-block; padding: 2px 9px; border-radius: 6px; background: var(--sunken); border: 1px solid var(--border); font-size: 12.5px; cursor: pointer; }
+.dschip:hover { border-color: var(--accent); color: var(--accent-strong); }
+
+/* ── tables ─────────────────────────────────────────────── */
+.tablewrap { overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); max-height: 72vh; }
+table.data { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
+table.data th {
+  position: sticky; top: 0; z-index: 2; background: var(--surface-2); text-align: left; font-weight: 600;
+  color: var(--muted); font-size: 12px; padding: 8px 10px; border-bottom: 1px solid var(--border);
+  white-space: nowrap; cursor: pointer; user-select: none;
+}
+table.data th:hover { color: var(--text); }
+table.data th .arrow { color: var(--accent); margin-left: 4px; }
+table.data td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+table.data tr:last-child td { border-bottom: 0; }
+table.data tbody tr:hover td { background: var(--surface-2); }
+table.data td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; font-family: var(--mono); font-size: 12.5px; }
+table.data td.mono { font-family: var(--mono); font-size: 12px; }
+.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 160px; max-width: 520px; cursor: pointer; }
+.clamp.open { -webkit-line-clamp: unset; display: block; }
+.empty { padding: 36px 16px; text-align: center; color: var(--muted); }
+.more { display: flex; gap: 8px; align-items: center; justify-content: center; padding: 12px; color: var(--muted); font-size: 13px; }
+.row-click { cursor: pointer; }
+
+/* ── action cards ───────────────────────────────────────── */
+.action { position: relative; overflow: hidden; }
+.action::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--sev, var(--border-strong)); }
+.action .ah { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px 6px 20px; flex-wrap: wrap; }
+.action .num { font-family: var(--mono); color: var(--faint); font-size: 12.5px; padding-top: 2px; min-width: 30px; }
+.action .title { flex: 1 1 300px; min-width: 0; }
+.action .title b { font-size: 15px; font-weight: 650; display: block; overflow-wrap: anywhere; }
+.action .title .item { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.action .ab { padding: 4px 16px 14px 20px; display: grid; gap: 10px; }
+.kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 4px 12px; font-size: 13.5px; }
+.kv .k { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; padding-top: 2px; }
+.kv .v { white-space: pre-wrap; overflow-wrap: anywhere; }
+.now { font-family: var(--mono); font-size: 12.5px; background: var(--sunken); border: 1px solid var(--border); border-radius: 7px; padding: 6px 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fix { border: 1px dashed var(--border-strong); border-radius: 9px; padding: 10px 12px; background: var(--surface-2); display: grid; gap: 8px; }
+.fix .lbl { font-size: 12px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; display: flex; align-items: center; gap: 8px; }
+.fix .proposal { font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 7px 9px; }
+.fix ol { margin: 0; padding-left: 22px; }
+.fix ol li { margin: 2px 0; overflow-wrap: anywhere; }
+.fix .how { color: var(--muted); font-size: 13px; }
+.answered { color: var(--ok); font-weight: 600; }
+.checks { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+
+/* ── changes and diffs ──────────────────────────────────── */
+.change { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.change:last-child { border-bottom: 0; }
+.change .ch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.change .ch b { font-weight: 650; overflow-wrap: anywhere; }
+.change .meta { color: var(--muted); font-size: 12.5px; }
+.diff { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.6; max-height: 9.6em; overflow: hidden; position: relative; }
+.diff.open { max-height: none; }
+.diff.long:not(.open)::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.2em; background: linear-gradient(transparent, var(--surface)); }
+ins { background: var(--ins-bg); color: var(--ins-text); text-decoration: none; border-radius: 3px; padding: 0 1px; }
+del { background: var(--del-bg); color: var(--del-text); border-radius: 3px; padding: 0 1px; }
+.sbs { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.sbs > div { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.sbs .cap { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); display: block; margin-bottom: 4px; }
+.linkish { border: 0; background: transparent; color: var(--accent); cursor: pointer; padding: 0; font-size: 12.5px; }
+.linkish:hover { text-decoration: underline; }
+
+/* ── verdict and message ────────────────────────────────── */
+.prose h3 { font-size: 15px; margin: 18px 0 6px; }
+.prose h3:first-child { margin-top: 0; }
+.prose h4 { font-size: 13.5px; margin: 14px 0 4px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.prose p { margin: 6px 0; }
+.prose ul, .prose ol { margin: 4px 0 8px; padding-left: 22px; }
+.prose li { margin: 3px 0; }
+.letter { max-width: 780px; }
+.letter .subject { font-weight: 650; font-size: 15px; padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 10px; }
+
+/* ── checklist matrix ───────────────────────────────────── */
+.matrix { border-collapse: separate; border-spacing: 2px; font-size: 12.5px; }
+.matrix th { font-weight: 600; color: var(--muted); font-size: 11px; position: sticky; top: 0; background: var(--surface); z-index: 2; padding: 2px; }
+.matrix th.q, .matrix td.q { width: 340px; min-width: 340px; max-width: 340px; position: sticky; left: 0; background: var(--surface); z-index: 1; text-align: left; }
+.matrix th.q, .matrix th.sum { z-index: 3; }
+.matrix td.q { padding: 4px 8px 4px 2px; }
+.matrix td.q .src { color: var(--faint); font-size: 11px; }
+.matrix th.sum, .matrix td.sum { width: 120px; min-width: 120px; position: sticky; left: 344px; background: var(--surface); z-index: 1; text-align: left; }
+.matrix td.sum { padding: 0 10px 0 4px; }
+.matrix td.cell { width: 14px; height: 14px; min-width: 14px; border-radius: 3px; padding: 0; }
+.matrix td.cell.wide { width: auto; height: auto; padding: 3px 8px; font-size: 11.5px; font-weight: 600; border-radius: 6px; text-align: center; vertical-align: middle; }
+.mini { display: flex; height: 7px; border-radius: 99px; overflow: hidden; background: var(--sunken); }
+.mini span { height: 100%; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: var(--surface); padding: 5px 11px; cursor: pointer; font-size: 12.5px; }
+.seg button + button { border-left: 1px solid var(--border-strong); }
+.seg button.on { background: var(--accent); color: var(--on-accent); }
+
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 50; }
+.toast.show { opacity: 1; }
+
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  nav.side { position: static; max-height: none; display: flex; overflow-x: auto; gap: 4px; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .side .group { display: none; }
+  .side a { white-space: nowrap; }
+  main { padding: 16px; }
+  .top { padding: 10px 16px; }
+  .search { width: 100%; }
+  .tools { width: 100%; }
+  .tile.wide { grid-column: auto; }
+  .sbs { grid-template-columns: 1fr; }
+  .kv { grid-template-columns: 1fr; }
+}
+@media print {
+  .top .tools, nav.side, .no-print, .more { display: none !important; }
+  .layout { display: block; }
+  .top { position: static; border: 0; }
+  body { background: #fff; }
+  .card, .tile, .tablewrap { box-shadow: none; }
+  .tablewrap { max-height: none; overflow: visible; }
+  .diff { max-height: none; }
+  .diff::after { display: none; }
+  .action { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">R</div>
+    <div><h1 id="title"></h1><div class="sub" id="sub"></div></div>
+  </div>
+  <div class="tools">
+    <input id="q" class="search" type="search" placeholder="Search this section" aria-label="Search this section" title="Search ( / )">
+    <select id="ds" class="ds" aria-label="Dataset"><option value="">All datasets</option></select>
+    <button id="theme" class="btn" type="button" title="Switch light / dark">Theme</button>
+    <button id="print" class="btn" type="button" title="Print the overview, the action list and the message">Print</button>
+  </div>
+</header>
+<div class="layout">
+  <nav class="side" id="nav" aria-label="Sections"></nav>
+  <main id="main"></main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script id="review-data" type="application/json">/*__REVIEW_DATA__*/</script>
+<script>
+(function () {
+  'use strict';
+  var D = JSON.parse(document.getElementById('review-data').textContent);
+  var S = D.sheets || {};
+
+  // ── small helpers ─────────────────────────────────────────────────────
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      var v = attrs[k];
+      if (v == null || v === false) return;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else if (k === 'style') el.setAttribute('style', v);
+      else el.setAttribute(k, v === true ? '' : v);
+    });
+    for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+    return el;
+  }
+  function add(el, kid) {
+    if (kid == null || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(function (k) { add(el, k); }); return; }
+    el.appendChild(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  function str(v) { return v == null ? '' : String(v); }
+  function sheet(name) { var s = S[name]; return s && s.columns ? s : { columns: [], rows: [] }; }
+  function col(sh) {
+    for (var i = 1; i < arguments.length; i++) {
+      var at = sh.columns.indexOf(arguments[i]);
+      if (at >= 0) return at;
+    }
+    return -1;
+  }
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+  function lines(text) { return str(text).split('\n').map(function (s) { return s.trim(); }).filter(Boolean); }
+  var store = {
+    get: function (k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } },
+    set: function (k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* private window */ } }
+  };
+  function toast(text) {
+    var t = document.getElementById('toast');
+    t.textContent = text; t.classList.add('show');
+    clearTimeout(toast.timer); toast.timer = setTimeout(function () { t.classList.remove('show'); }, 1600);
+  }
+  function copy(text) {
+    function fallback() {
+      var area = h('textarea', { style: 'position:fixed;opacity:0' });
+      area.value = text; document.body.appendChild(area); area.select();
+      try { document.execCommand('copy'); toast('Copied'); } catch (e) { toast('Copy failed -- select the text instead'); }
+      area.remove();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast('Copied'); }, fallback);
+    } else fallback();
+  }
+
+  // ── tones: severity, verdict and status words to a colour ─────────────
+  var SEVERITIES = ['Critical', 'High', 'Verify', 'Medium', 'Decision', 'Low'];
+  function tone(text) {
+    var t = str(text).trim(), l = t.toLowerCase();
+    if (!t) return 'neutral';
+    for (var i = 0; i < SEVERITIES.length; i++) {
+      var s = SEVERITIES[i];
+      if (t === s || t.indexOf(s + ':') === 0) return s.toLowerCase();
+    }
+    if (l.indexOf('blocked') === 0) return 'critical';
+    if (l.indexOf('not ready') === 0) return 'high';
+    if (l.indexOf('acceptable') === 0) return 'medium';
+    if (l === 'ready' || l === 'ok' || l === 'pass' || l === 'applied' || l.indexOf('all ') === 0) return 'ok';
+    if (l.indexOf('fail') === 0 || l.indexOf('missing') === 0 || l.indexOf('rejected') === 0) return 'critical';
+    if (l.indexOf('corrected') === 0) return 'corrected';
+    if (l.indexOf('verify') === 0) return 'verify';
+    if (l === 'proposed') return 'decision';
+    if (l === 'info') return 'info';
+    return 'neutral';
+  }
+  function pill(text, cls) { return h('span', { class: 'pill tone-' + (cls || tone(text)) }, str(text)); }
+
+  // ── word diff ─────────────────────────────────────────────────────────
+  var TOKEN = /\s+|[0-9A-Za-zÀ-ɏ_]+|[^\s0-9A-Za-zÀ-ɏ_]/g;
+  function tokens(s) { return str(s).match(TOKEN) || []; }
+  function diff(a, b) {
+    var A = tokens(a), B = tokens(b), ops = [];
+    var p = 0;
+    while (p < A.length && p < B.length && A[p] === B[p]) p++;
+    var s = 0;
+    while (s < A.length - p && s < B.length - p && A[A.length - 1 - s] === B[B.length - 1 - s]) s++;
+    var a1 = A.slice(p, A.length - s), b1 = B.slice(p, B.length - s);
+    if (p) ops.push(['=', A.slice(0, p).join('')]);
+    var n = a1.length, m = b1.length;
+    if (n * m > 360000) {
+      if (n) ops.push(['-', a1.join('')]);
+      if (m) ops.push(['+', b1.join('')]);
+    } else if (n || m) {
+      var w = m + 1, L = new Uint32Array((n + 1) * w);
+      for (var i = n - 1; i >= 0; i--) for (var j = m - 1; j >= 0; j--)
+        L[i * w + j] = a1[i] === b1[j] ? L[(i + 1) * w + j + 1] + 1 : Math.max(L[(i + 1) * w + j], L[i * w + j + 1]);
+      var x = 0, y = 0;
+      while (x < n && y < m) {
+        if (a1[x] === b1[y]) { ops.push(['=', a1[x]]); x++; y++; }
+        else if (L[(x + 1) * w + y] >= L[x * w + y + 1]) { ops.push(['-', a1[x]]); x++; }
+        else { ops.push(['+', b1[y]]); y++; }
+      }
+      while (x < n) ops.push(['-', a1[x++]]);
+      while (y < m) ops.push(['+', b1[y++]]);
+    }
+    if (s) ops.push(['=', A.slice(A.length - s).join('')]);
+    // One change per stretch: a lone space kept between two changed words
+    // splits them into confetti, so it joins the change on both sides.
+    var out = [], run = null;
+    function same(text) {
+      if (out.length && out[out.length - 1][0] === '=') out[out.length - 1][1] += text;
+      else out.push(['=', text]);
+    }
+    function flush() {
+      if (!run) return;
+      // Spacing alone (a double space made single) is not worth a mark.
+      if (!run.d.trim() && !run.a.trim()) same(run.a);
+      else if (!run.d.trim()) out.push(['+', run.a]);
+      else if (!run.a.trim()) { out.push(['-', run.d]); if (run.a) same(run.a); }
+      else { out.push(['-', run.d]); out.push(['+', run.a]); }
+      run = null;
+    }
+    for (var k = 0; k < ops.length; k++) {
+      var op = ops[k];
+      if (op[0] === '=') {
+        var bridge = run && /^\s+$/.test(op[1]) && k + 1 < ops.length && ops[k + 1][0] !== '=';
+        if (bridge) { run.d += op[1]; run.a += op[1]; continue; }
+        flush();
+        same(op[1]);
+      } else {
+        run = run || { d: '', a: '' };
+        if (op[0] === '-') run.d += op[1]; else run.a += op[1];
+      }
+    }
+    flush();
+    return out;
+  }
+  function diffView(before, after) {
+    var box = h('div', { class: 'diff' });
+    if (str(before) === str(after)) {
+      add(box, after);
+      box.appendChild(h('span', { class: 'meta' }, '  (unchanged text)'));
+    } else if (!str(before)) {
+      box.appendChild(h('ins', null, after));
+    } else if (!str(after)) {
+      box.appendChild(h('del', null, before));
+    } else {
+      var ops = diff(before, after);
+      ops.forEach(function (op) {
+        box.appendChild(op[0] === '=' ? document.createTextNode(op[1])
+          : h(op[0] === '+' ? 'ins' : 'del', null, op[1]));
+      });
+      if (ops.every(function (op) { return op[0] === '='; }))
+        box.appendChild(h('span', { class: 'meta' }, '  (only the spacing changed)'));
+    }
+    return box;
+  }
+  function sideBySide(before, after) {
+    var ops = diff(before, after), left = h('div', null, h('span', { class: 'cap' }, 'Before')),
+      right = h('div', null, h('span', { class: 'cap' }, 'After'));
+    ops.forEach(function (op) {
+      if (op[0] !== '+') left.appendChild(op[0] === '=' ? document.createTextNode(op[1]) : h('del', null, op[1]));
+      if (op[0] !== '-') right.appendChild(op[0] === '=' ? document.createTextNode(op[1]) : h('ins', null, op[1]));
+    });
+    if (!str(before)) left.appendChild(h('span', { class: 'meta' }, '(empty)'));
+    if (!str(after)) right.appendChild(h('span', { class: 'meta' }, '(empty)'));
+    return h('div', { class: 'sbs' }, left, right);
+  }
+  function changeBody(before, after) {
+    var wrap = h('div'), mode = 'inline', view = diffView(before, after);
+    var tools = h('div', { class: 'no-print', style: 'display:flex;gap:12px;margin-top:4px' });
+    var expand = h('button', { class: 'linkish', type: 'button' }, 'Show all');
+    var toggle = h('button', { class: 'linkish', type: 'button' }, 'Side by side');
+    function render() {
+      wrap.replaceChildren();
+      view = mode === 'inline' ? diffView(before, after) : sideBySide(before, after);
+      wrap.appendChild(view);
+      tools.replaceChildren(toggle);
+      toggle.textContent = mode === 'inline' ? 'Side by side' : 'Inline';
+      if (mode === 'inline') {
+        requestAnimationFrame(function () {
+          if (view.scrollHeight > view.clientHeight + 4) {
+            view.classList.add('long');
+            tools.insertBefore(expand, toggle);
+          }
+        });
+      }
+      wrap.appendChild(tools);
+    }
+    expand.onclick = function () {
+      view.classList.toggle('open');
+      expand.textContent = view.classList.contains('open') ? 'Show less' : 'Show all';
+    };
+    toggle.onclick = function () { mode = mode === 'inline' ? 'sbs' : 'inline'; render(); };
+    render();
+    return wrap;
+  }
+
+  // ── the datasets ──────────────────────────────────────────────────────
+  var OV = sheet('Activities overview');
+  var iLabel = col(OV, 'Label'), iFile = col(OV, 'Source file'), iVerdict = col(OV, 'Verdict');
+  var DATASETS = OV.rows.map(function (r) { return str(r[iLabel]); }).filter(Boolean);
+  if (!DATASETS.length) DATASETS = sheet('Checklist status').columns.slice(2);
+  var FILE_OF = {};
+  OV.rows.forEach(function (r) { FILE_OF[str(r[iLabel])] = str(r[iFile]); });
+
+  // ── state ─────────────────────────────────────────────────────────────
+  var state = { section: 'overview', q: '', ds: '' };
+  var wantedDs = store.get('review-ds:' + D.project);
+  if (wantedDs && DATASETS.indexOf(wantedDs) >= 0) state.ds = wantedDs;
+
+  function query() { return state.q.trim().toLowerCase(); }
+  function rowMatches(row) {
+    var q = query();
+    if (!q) return true;
+    for (var i = 0; i < row.length; i++) if (str(row[i]).toLowerCase().indexOf(q) >= 0) return true;
+    return false;
+  }
+  function dsIn(value, mode) {
+    if (!state.ds) return true;
+    var v = str(value);
+    if (mode === 'contains') return v.indexOf(state.ds) >= 0;
+    if (mode === 'lines') return lines(v).indexOf(state.ds) >= 0;
+    return v === state.ds;
+  }
+  function setDataset(label) {
+    state.ds = label || '';
+    store.set('review-ds:' + D.project, state.ds);
+    document.getElementById('ds').value = state.ds;
+    render();
+  }
+
+  // ── generic table ─────────────────────────────────────────────────────
+  var NUMERIC = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
+  function table(sh, opts) {
+    opts = opts || {};
+    var hide = opts.hide || [], status = opts.status || [], mono = opts.mono || [];
+    var dsCol = opts.dsCol == null ? -1 : opts.dsCol;
+    var show = sh.columns.map(function (c, i) { return i; }).filter(function (i) {
+      return hide.indexOf(sh.columns[i]) < 0 && !(state.ds && i === dsCol && opts.dsMode !== 'lines' && opts.dsMode !== 'contains');
+    });
+    var rows = sh.rows.filter(function (r) { return (dsCol < 0 || dsIn(r[dsCol], opts.dsMode)) && rowMatches(r); });
+    var sort = table.sorts[opts.key] || null;
+    if (sort) {
+      rows = rows.slice().sort(function (a, b) {
+        var x = a[sort.i], y = b[sort.i];
+        var nx = typeof x === 'number' || NUMERIC.test(str(x)), ny = typeof y === 'number' || NUMERIC.test(str(y));
+        var c = nx && ny ? Number(x) - Number(y) : str(x).localeCompare(str(y), undefined, { numeric: true });
+        return sort.dir * c;
+      });
+    }
+    var wrap = h('div');
+    if (!rows.length) {
+      wrap.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty' },
+        sh.rows.length ? 'Nothing matches the search or the dataset filter.' : (opts.empty || 'Nothing here.'))));
+      return wrap;
+    }
+    var page = opts.page || 200, shown = 0;
+    var tbody = h('tbody');
+    var head = h('tr', null, show.map(function (i) {
+      var on = sort && sort.i === i;
+      return h('th', {
+        title: 'Sort by ' + sh.columns[i],
+        onclick: function () {
+          var cur = table.sorts[opts.key];
+          table.sorts[opts.key] = cur && cur.i === i ? (cur.dir === 1 ? { i: i, dir: -1 } : null) : { i: i, dir: 1 };
+          render();
+        }
+      }, sh.columns[i], on ? h('span', { class: 'arrow' }, sort.dir === 1 ? '↑' : '↓') : null);
+    }));
+    var more = h('div', { class: 'more' });
+    function cell(r, i) {
+      var v = r[i], name = sh.columns[i];
+      if (status.indexOf(name) >= 0 && str(v)) return h('td', null, pill(v));
+      if (typeof v === 'number' || (NUMERIC.test(str(v)) && str(v).length < 24)) return h('td', { class: 'num' }, str(v));
+      var text = str(v);
+      if (text.length > 140 || text.indexOf('\n') >= 0) {
+        return h('td', null, h('div', { class: 'clamp', title: 'Click to expand', onclick: function () { this.classList.toggle('open'); } }, text));
+      }
+      return h('td', { class: mono.indexOf(name) >= 0 ? 'mono' : null }, text);
+    }
+    function fill(n) {
+      var end = Math.min(rows.length, shown + n);
+      for (var k = shown; k < end; k++) {
+        var r = rows[k];
+        var tr = h('tr', null, show.map(function (i) { return cell(r, i); }));
+        if (opts.onRow) { tr.classList.add('row-click'); tr.onclick = opts.onRow.bind(null, r); }
+        tbody.appendChild(tr);
+      }
+      shown = end;
+      more.replaceChildren();
+      if (shown < rows.length) {
+        more.appendChild(document.createTextNode('Showing ' + shown + ' of ' + rows.length));
+        more.appendChild(h('button', { class: 'btn small', type: 'button', onclick: function () { fill(page); } }, 'Show ' + Math.min(page, rows.length - shown) + ' more'));
+        more.appendChild(h('button', { class: 'btn small ghost', type: 'button', onclick: function () { fill(rows.length); } }, 'Show all'));
+      } else if (rows.length > 20) {
+        more.appendChild(document.createTextNode(plural(rows.length, 'row')));
+      }
+    }
+    fill(page);
+    wrap.appendChild(h('div', { class: 'tablewrap' }, h('table', { class: 'data' }, h('thead', null, head), tbody)));
+    wrap.appendChild(more);
+    return wrap;
+  }
+  table.sorts = {};
+
+  // ── markdown-like text (the verdict, the message) ─────────────────────
+  function prose(textLines) {
+    var box = h('div', { class: 'prose' }), list = null, listTag = '';
+    function close() { list = null; listTag = ''; }
+    textLines.forEach(function (raw, idx) {
+      var line = str(raw).replace(/\s+$/, '');
+      if (!line.trim()) { close(); return; }
+      var m;
+      if ((m = /^#\s+(.*)$/.exec(line))) { close(); box.appendChild(h('h3', null, m[1])); return; }
+      if ((m = /^##\s+(.*)$/.exec(line))) { close(); box.appendChild(h('h4', null, m[1])); return; }
+      if ((m = /^\s*[-•*]\s+(.*)$/.exec(line))) {
+        if (listTag !== 'ul') { list = h('ul'); listTag = 'ul'; box.appendChild(list); }
+        list.appendChild(h('li', null, m[1])); return;
+      }
+      if ((m = /^\s*(\d+)\.\s+(.*)$/.exec(line))) {
+        if (listTag !== 'ol') { list = h('ol', { start: m[1] }); listTag = 'ol'; box.appendChild(list); }
+        list.appendChild(h('li', null, m[2])); return;
+      }
+      close();
+      // A short line opening a list is that list's heading.
+      var next = str(textLines[idx + 1]);
+      if (line.length < 60 && /^\s*([-•*]|\d+\.)\s/.test(next)) box.appendChild(h('h3', null, line));
+      else box.appendChild(h('p', null, line));
+    });
+    return box;
+  }
+
+  // ── sections ──────────────────────────────────────────────────────────
+  function head(title, lead, right) {
+    var r = h('div', { class: 'right' });
+    if (state.ds) r.appendChild(h('span', { class: 'filter-note' }, 'Dataset: ' + state.ds,
+      h('button', { type: 'button', title: 'Show all datasets', onclick: function () { setDataset(''); } }, '×')));
+    add(r, right);
+    return h('div', { class: 'section-head' }, h('h2', null, title), r, lead ? h('div', { class: 'lead' }, lead) : null);
+  }
+
+  var AL = sheet('Action_list');
+  function actionRows() {
+    var iD = col(AL, 'Datasets');
+    return AL.rows.filter(function (r) { return dsIn(r[iD], 'lines') && rowMatches(r); });
+  }
+
+  function overview(main) {
+    main.appendChild(head('Overview', 'Where each dataset stands, and what is still open.'));
+    var verdicts = [['Blocked', 'critical'], ['Not ready', 'high'], ['Acceptable', 'medium'], ['Ready', 'ok']];
+    var rows = OV.rows.filter(function (r) { return dsIn(r[iLabel]); });
+    var counts = verdicts.map(function (v) {
+      return rows.filter(function (r) { return str(r[iVerdict]).toLowerCase().indexOf(v[0].toLowerCase()) === 0; }).length;
+    });
+    var total = rows.length || 1;
+    var actions = actionRows(), iSev = col(AL, 'Severity');
+    var bySev = {};
+    actions.forEach(function (r) { bySev[str(r[iSev])] = (bySev[str(r[iSev])] || 0) + 1; });
+    var CH = sheet('Changes Applied'), DL = sheet('Deleted');
+    // What was deleted is either its own sheet (older reviews) or Changes
+    // Applied rows with "(deleted)" as the new value.
+    var gone = function (r) { return str(r[3]) === '(deleted)'; };
+    var nChanges = CH.rows.filter(function (r) { return dsIn(r[0]) && !gone(r); }).length;
+    var nDeleted = DL.rows.filter(function (r) { return dsIn(r[0]); }).length
+      + CH.rows.filter(function (r) { return dsIn(r[0]) && gone(r); }).length;
+
+    var tiles = h('div', { class: 'tiles' });
+    tiles.appendChild(h('div', { class: 'tile wide' },
+      h('div', { class: 'k' }, state.ds ? 'This dataset' : 'Datasets'),
+      h('div', { class: 'v' }, rows.length),
+      h('div', { class: 'bar' }, verdicts.map(function (v, i) {
+        return counts[i] ? h('span', { class: 'dot-' + v[1], style: 'width:' + (100 * counts[i] / total) + '%', title: v[0] + ': ' + counts[i] }) : null;
+      })),
+      h('div', { class: 'legend' }, verdicts.map(function (v, i) {
+        return h('span', null, h('i', { class: 'dot-' + v[1] }), v[0] + ' ' + counts[i]);
+      }))));
+    tiles.appendChild(h('div', { class: 'tile' },
+      h('div', { class: 'k' }, 'Open items'),
+      h('div', { class: 'v' }, actions.length),
+      h('div', { class: 'sevrow' }, SEVERITIES.filter(function (s) { return bySev[s]; }).map(function (s) {
+        return pill(s + ' ' + bySev[s], s.toLowerCase());
+      }), actions.length ? null : h('span', { class: 's' }, 'Nothing left to answer'))));
+    tiles.appendChild(h('div', { class: 'tile' },
+      h('div', { class: 'k' }, 'Changes applied'), h('div', { class: 'v' }, nChanges),
+      h('div', { class: 's' }, 'written to the datasets')));
+    tiles.appendChild(h('div', { class: 'tile' },
+      h('div', { class: 'k' }, 'Deleted'), h('div', { class: 'v' }, nDeleted),
+      h('div', { class: 's' }, 'rows, cells or sheets removed')));
+    main.appendChild(tiles);
+
+    // The datasets, worst first.
+    var order = { critical: 0, high: 1, medium: 2, ok: 3, neutral: 4 };
+    var sevCols = SEVERITIES.map(function (s) { return col(OV, s); });
+    var iAuto = col(OV, 'Auto-corrected');
+    var list = rows.slice().sort(function (a, b) {
+      return (order[tone(a[iVerdict])] - order[tone(b[iVerdict])]) || str(a[iLabel]).localeCompare(str(b[iLabel]));
+    });
+    var card = h('div', { class: 'card' }, h('div', { class: 'card-h' }, h('h3', null, 'Datasets'),
+      h('span', { class: 'meta', style: 'color:var(--muted);font-size:12.5px' }, 'Click a dataset to see only its items')));
+    var body = h('tbody');
+    list.forEach(function (r) {
+      var chips = SEVERITIES.map(function (s, k) {
+        var n = Number(r[sevCols[k]] || 0);
+        return n ? pill(s + ' ' + n, s.toLowerCase()) : null;
+      }).filter(Boolean);
+      body.appendChild(h('tr', { class: 'row-click', onclick: function () { setDataset(str(r[iLabel])); } },
+        h('td', null, h('b', null, str(r[iLabel])), h('div', { class: 'meta', style: 'color:var(--muted);font-size:12px' }, str(r[iFile]))),
+        h('td', null, pill(r[iVerdict])),
+        h('td', null, h('div', { class: 'chips' }, chips.length ? chips : h('span', { style: 'color:var(--muted)' }, 'none'))),
+        h('td', { class: 'num' }, str(r[iAuto] || 0))));
+    });
+    card.appendChild(h('div', { class: 'tablewrap', style: 'border:0;box-shadow:none;border-radius:0 0 10px 10px' },
+      h('table', { class: 'data' }, h('thead', null, h('tr', null,
+        h('th', null, 'Dataset'), h('th', null, 'Verdict'), h('th', null, 'Checklist items by severity'), h('th', null, 'Auto-corrected'))), body)));
+    main.appendChild(card);
+
+    // The written verdict.
+    var vlines = (D.verdict && D.verdict.lines) || [];
+    if (vlines.length) {
+      var vb = h('div', { class: 'card-b' }), full = vlines.length <= 40;
+      function draw() {
+        vb.replaceChildren(prose(full ? vlines : vlines.slice(0, 40)));
+        if (vlines.length > 40) vb.appendChild(h('button', { class: 'btn small no-print', type: 'button', onclick: function () { full = !full; draw(); } },
+          full ? 'Show less' : 'Show the whole verdict (' + vlines.length + ' lines)'));
+      }
+      draw();
+      main.appendChild(h('div', { class: 'card', style: 'margin-top:14px' }, h('div', { class: 'card-h' }, h('h3', null, 'Written verdict')), vb));
+    }
+  }
+
+  var actionFilter = { sev: '', area: '' };
+  function actionsSection(main) {
+    var iN = col(AL, '#'), iSev = col(AL, 'Severity'), iArea = col(AL, 'Area'), iIssue = col(AL, 'Issue'),
+      iItem = col(AL, 'Item'), iDet = col(AL, 'Detail'), iDs = col(AL, 'Datasets'), iCount = col(AL, 'n'),
+      iCheck = col(AL, 'Checklist check'), iProp = col(AL, 'proposed_fix'), iCh = col(AL, 'choices'),
+      iYour = col(AL, 'your_fix'), iHow = col(AL, 'how_to_fix');
+    var base = actionRows();
+    var answered = base.filter(function (r) { return str(r[iYour]).trim(); }).length;
+    main.appendChild(head('Action list', 'One card per distinct error, with every dataset it affects. ' +
+      'Answer in the yellow your_fix column of the workbook’s Action_list -- one answer covers every dataset on the row.',
+      base.length ? h('span', { class: 'tag' }, answered + ' of ' + base.length + ' answered') : null));
+    var bySev = {}, areas = {};
+    base.forEach(function (r) { bySev[str(r[iSev])] = (bySev[str(r[iSev])] || 0) + 1; areas[str(r[iArea])] = 1; });
+    var bar = h('div', { class: 'chips no-print', style: 'margin-bottom:14px;align-items:center' });
+    function chip(label, value, n) {
+      return h('button', { type: 'button', class: 'chip' + (actionFilter.sev === value ? ' on' : ''), onclick: function () { actionFilter.sev = value; render(); } },
+        label, h('span', { class: 'c' }, n));
+    }
+    bar.appendChild(chip('All', '', base.length));
+    SEVERITIES.forEach(function (s) { if (bySev[s]) bar.appendChild(chip(s, s, bySev[s])); });
+    var areaSel = h('select', { class: 'ds', style: 'margin-left:auto', 'aria-label': 'Area',
+      onchange: function () { actionFilter.area = this.value; render(); } },
+      h('option', { value: '' }, 'All areas'),
+      Object.keys(areas).filter(Boolean).sort().map(function (a) { return h('option', { value: a }, a); }));
+    areaSel.value = actionFilter.area;
+    bar.appendChild(areaSel);
+    main.appendChild(bar);
+
+    var rows = base.filter(function (r) {
+      return (!actionFilter.sev || str(r[iSev]) === actionFilter.sev) && (!actionFilter.area || str(r[iArea]) === actionFilter.area);
+    });
+    if (!rows.length) {
+      main.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty' },
+        AL.rows.length ? 'No open items match.' : 'No open items -- nothing left to answer.')));
+      return;
+    }
+    rows.forEach(function (r) {
+      var sev = str(r[iSev]), names = lines(r[iDs]);
+      var plain = [], now = '', expected = '';
+      str(r[iDet]).split('\n').forEach(function (line) {
+        if (line.indexOf('Now: ') === 0) now = line.slice(5);
+        else if (line.indexOf('Expected: ') === 0) expected = line.slice(10);
+        else if (line.trim()) plain.push(line);
+      });
+      var kv = h('div', { class: 'kv' });
+      if (plain.length) { kv.appendChild(h('div', { class: 'k' }, 'Why')); kv.appendChild(h('div', { class: 'v' }, plain.join('\n'))); }
+      if (now) { kv.appendChild(h('div', { class: 'k' }, 'Now')); kv.appendChild(h('div', null, h('div', { class: 'now' }, now))); }
+      if (expected) { kv.appendChild(h('div', { class: 'k' }, 'Expected')); kv.appendChild(h('div', { class: 'v' }, expected)); }
+
+      var dsBox = h('div', { class: 'chips' }), open = names.length <= 8;
+      function drawDs() {
+        dsBox.replaceChildren();
+        (open ? names : names.slice(0, 6)).forEach(function (n) {
+          dsBox.appendChild(h('span', { class: 'dschip', title: (FILE_OF[n] || '') + '\nClick to see only this dataset', onclick: function () { setDataset(n); } }, n));
+        });
+        if (names.length > 8) dsBox.appendChild(h('button', { class: 'linkish', type: 'button', onclick: function () { open = !open; drawDs(); } },
+          open ? 'Show fewer' : '+ ' + (names.length - 6) + ' more'));
+      }
+      drawDs();
+      kv.appendChild(h('div', { class: 'k' }, plural(names.length || Number(r[iCount]) || 0, 'dataset')));
+      kv.appendChild(dsBox);
+      var checks = lines(r[iCheck]).map(function (c) { return c.replace(/^•\s*/, ''); });
+      if (checks.length) {
+        kv.appendChild(h('div', { class: 'k' }, 'Checklist'));
+        kv.appendChild(h('ul', { class: 'checks' }, checks.map(function (c) { return h('li', null, c); })));
+      }
+
+      var fix = h('div', { class: 'fix' });
+      var yours = str(r[iYour]).trim(), choices = lines(r[iCh]), proposal = str(r[iProp]).trim();
+      if (yours) fix.appendChild(h('div', null, h('span', { class: 'answered' }, '✓ Answered: '), yours));
+      if (choices.length) {
+        fix.appendChild(h('div', { class: 'lbl' }, 'Choices -- type the number in your_fix'));
+        fix.appendChild(h('ol', null, choices.map(function (c) { return h('li', null, c.replace(/^\d+\s*=\s*/, '')); })));
+      } else if (proposal) {
+        fix.appendChild(h('div', { class: 'lbl' }, 'Proposed fix',
+          h('button', { class: 'linkish no-print', type: 'button', onclick: function () { copy(proposal); } }, 'Copy')));
+        fix.appendChild(h('div', { class: 'proposal' }, proposal));
+      }
+      if (str(r[iHow]).trim()) fix.appendChild(h('div', { class: 'how' }, str(r[iHow])));
+
+      main.appendChild(h('div', { class: 'card action', style: '--sev: var(--' + sev.toLowerCase() + ', var(--border-strong))' },
+        h('div', { class: 'ah' },
+          h('span', { class: 'num' }, '#' + str(r[iN])),
+          h('div', { class: 'title' }, h('b', null, str(r[iIssue])), h('span', { class: 'item' }, str(r[iItem]))),
+          h('div', { class: 'chips' }, pill(sev, sev.toLowerCase()), str(r[iArea]) ? h('span', { class: 'tag' }, str(r[iArea])) : null)),
+        h('div', { class: 'ab' }, kv, fix.childNodes.length ? fix : null)));
+    });
+  }
+
+  function message(main) {
+    var text = str(D.verdict && D.verdict.message);
+    main.appendChild(head('Message to the data provider', 'Rebuilt on every run from what was corrected and what is still needed. Fill in the names before sending.',
+      text ? h('button', { class: 'btn primary', type: 'button', onclick: function () { copy(text); } }, 'Copy message') : null));
+    if (!text) { main.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty' }, 'No message in this workbook.'))); return; }
+    var all = text.split('\n'), subject = '';
+    if (/^subject:/i.test(all[0] || '')) { subject = all[0].replace(/^subject:\s*/i, ''); all = all.slice(1); }
+    main.appendChild(h('div', { class: 'card letter' }, h('div', { class: 'card-b' },
+      subject ? h('div', { class: 'subject' }, h('span', { style: 'color:var(--muted);font-weight:500' }, 'Subject: '), subject) : null,
+      prose(all))));
+  }
+
+  var matrixMode = 'failing';
+  function checklist(main) {
+    main.appendChild(head('Checklist', 'The internal review checklist: the items that fail, and every check against every dataset.'));
+    var RV = sheet('Review_vs_decisions');
+    if (RV.rows.length) {
+      main.appendChild(h('h3', { style: 'font-size:15px;margin:4px 0 8px' }, 'Failing checklist items'));
+      main.appendChild(table(RV, { key: 'rv', status: ['Severity'], dsCol: col(RV, 'Affected datasets'), dsMode: 'contains', page: 100 }));
+    }
+    var CS = sheet('Checklist status');
+    if (!CS.rows.length) return;
+    var labels = CS.columns.slice(2);
+    var cols = labels.map(function (l, i) { return i + 2; }).filter(function (i) { return dsIn(CS.columns[i]); });
+    var seg = h('div', { class: 'seg no-print' }, [['failing', 'Failing'], ['corrected', 'Corrected'], ['unchecked', 'Needs a reviewer'], ['all', 'All']].map(function (m) {
+      return h('button', { type: 'button', class: matrixMode === m[0] ? 'on' : '', onclick: function () { matrixMode = m[0]; render(); } }, m[1]);
+    }));
+    main.appendChild(h('div', { class: 'section-head', style: 'margin-top:22px' }, h('h2', { style: 'font-size:15px' }, 'Every check × dataset'), h('div', { class: 'right' }, seg),
+      h('div', { class: 'legend', style: 'flex-basis:100%' }, [['OK', 'ok'], ['FAIL', 'critical'], ['CORRECTED', 'corrected'], ['INFO -- needs a reviewer or verify', 'info']].map(function (l) {
+        return h('span', null, h('i', { class: 'dot-' + l[1] }), l[0]);
+      }))));
+    var rows = CS.rows.filter(function (r) {
+      var vals = cols.map(function (i) { return str(r[i]).toUpperCase(); });
+      if (!rowMatches(r)) return false;
+      if (matrixMode === 'failing') return vals.indexOf('FAIL') >= 0;
+      if (matrixMode === 'corrected') return vals.indexOf('CORRECTED') >= 0;
+      if (matrixMode === 'unchecked') return vals.indexOf('INFO') >= 0;
+      return true;
+    });
+    if (!rows.length) { main.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty' }, 'No checks in this view.'))); return; }
+    var wide = cols.length <= 10;
+    var thead = h('tr', null, h('th', { class: 'q' }, 'Check'), h('th', { class: 'sum' }, 'Across datasets'),
+      cols.map(function (i, k) { return h('th', { title: CS.columns[i] }, wide ? CS.columns[i].slice(0, 18) : String(k + 1)); }));
+    var body = h('tbody');
+    var shown = 0, page = 80;
+    var more = h('div', { class: 'more' });
+    function fill(n) {
+      var end = Math.min(rows.length, shown + n);
+      for (var k = shown; k < end; k++) {
+        var r = rows[k], c = { ok: 0, critical: 0, corrected: 0, info: 0 };
+        var cells = cols.map(function (i) {
+          var v = str(r[i]), t = tone(v);
+          if (t === 'verify') t = 'info';
+          if (c[t] != null) c[t]++;
+          // Few datasets: the status in words.  Many: a coloured square each.
+          return h('td', { class: wide ? 'cell wide tone-' + t : 'cell dot-' + t, title: CS.columns[i] + ': ' + v }, wide ? v : null);
+        });
+        var tot = cols.length || 1;
+        body.appendChild(h('tr', null,
+          h('td', { class: 'q' }, str(r[1]), h('div', { class: 'src' }, str(r[0]))),
+          h('td', { class: 'sum' }, h('div', { class: 'mini', title: 'OK ' + c.ok + ' · FAIL ' + c.critical + ' · CORRECTED ' + c.corrected + ' · INFO ' + c.info },
+            ['ok', 'critical', 'corrected', 'info'].map(function (t) { return c[t] ? h('span', { class: 'dot-' + t, style: 'width:' + (100 * c[t] / tot) + '%' }) : null; }))),
+          cells));
+      }
+      shown = end;
+      more.replaceChildren();
+      if (shown < rows.length) more.appendChild(h('button', { class: 'btn small', type: 'button', onclick: function () { fill(page); } }, 'Show more (' + (rows.length - shown) + ')'));
+    }
+    fill(page);
+    if (!wide) {
+      // the cells are colour only: say which number is which dataset
+      main.appendChild(h('details', { class: 'no-print', style: 'margin:0 0 10px;font-size:12.5px;color:var(--muted)' },
+        h('summary', { style: 'cursor:pointer' }, 'Which dataset is which number'),
+        h('ol', { style: 'columns:2 320px;margin:6px 0' }, cols.map(function (i) { return h('li', null, CS.columns[i]); }))));
+    }
+    main.appendChild(h('div', { class: 'tablewrap', style: 'padding:6px' }, h('table', { class: 'matrix' }, h('thead', null, thead), body)));
+    main.appendChild(more);
+  }
+
+  function changeList(main, items, empty) {
+    if (!items.length) { main.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty' }, empty))); return; }
+    var card = h('div', { class: 'card' }), shown = 0, page = 60, more = h('div', { class: 'more' });
+    function fill(n) {
+      var end = Math.min(items.length, shown + n);
+      for (var k = shown; k < end; k++) {
+        var it = items[k];
+        card.appendChild(h('div', { class: 'change' },
+          h('div', { class: 'ch' }, h('b', null, it.title), it.pills, h('span', { class: 'meta' }, it.meta)),
+          it.sub ? h('div', { class: 'meta', style: 'margin:-2px 0 6px' }, it.sub) : null,
+          changeBody(it.before, it.after)));
+      }
+      shown = end;
+      more.replaceChildren();
+      if (shown < items.length) {
+        more.appendChild(document.createTextNode('Showing ' + shown + ' of ' + items.length));
+        more.appendChild(h('button', { class: 'btn small', type: 'button', onclick: function () { fill(page); } }, 'Show more'));
+        more.appendChild(h('button', { class: 'btn small ghost', type: 'button', onclick: function () { fill(items.length); } }, 'Show all'));
+      }
+    }
+    fill(page);
+    main.appendChild(card);
+    main.appendChild(more);
+  }
+
+  function corrections(main) {
+    var C = sheet('Corrections');
+    var i = {};
+    C.columns.forEach(function (c, k) { i[c] = k; });
+    main.appendChild(head('Corrections', 'Every correction made to these datasets, however many runs -- one row per distinct change. ' +
+      'Set apply to no in the workbook’s Corrections sheet to undo one everywhere.'));
+    var items = C.rows.filter(function (r) { return dsIn(r[i.datasets], 'lines') && rowMatches(r); }).map(function (r) {
+      var names = lines(r[i.datasets]);
+      var apply = str(r[i.apply]).trim().toLowerCase();
+      return {
+        title: str(r[i.field]),
+        pills: [pill(r[i.status]), apply && apply !== 'yes' ? pill('apply: ' + apply, 'critical') : null, h('span', { class: 'tag' }, str(r[i.type]))],
+        meta: str(r[i.issue]),
+        sub: (names.length > 3 ? names.slice(0, 3).join(' · ') + ' + ' + (names.length - 3) + ' more' : names.join(' · ')) +
+          (str(r[i['last applied']]) ? '  —  last applied ' + str(r[i['last applied']]) : ''),
+        before: str(r[i.before]), after: str(r[i.after])
+      };
+    });
+    changeList(main, items, C.rows.length ? 'Nothing matches.' : 'No corrections recorded yet.');
+  }
+
+  function changes(main) {
+    var C = sheet('Changes Applied');
+    main.appendChild(head('Changes applied', 'Everything written to the datasets, in the order it was written.'));
+    var rows = C.rows.filter(function (r) { return dsIn(r[0]) && rowMatches(r); });
+    var items = rows.slice().reverse().map(function (r) {
+      return {
+        title: str(r[1]), pills: [], meta: str(r[5]),
+        sub: state.ds ? (str(r[4]) ? 'Checklist ' + str(r[4]) : '') : str(r[0]) + (str(r[4]) ? '  —  checklist ' + str(r[4]) : ''),
+        before: str(r[2]), after: str(r[3])
+      };
+    });
+    changeList(main, items, C.rows.length ? 'Nothing matches.' : 'Nothing has been written yet.');
+  }
+
+  function plainTable(name, title, lead, opts) {
+    return function (main) {
+      var sh = sheet(name);
+      main.appendChild(head(title, lead));
+      opts = opts || {};
+      var dsc = opts.dsName ? col(sh, opts.dsName) : col(sh, 'Dataset');
+      main.appendChild(table(sh, { key: name, dsCol: dsc, status: opts.status || ['Status'], hide: opts.hide || [], mono: opts.mono || [], page: 200, empty: opts.empty }));
+    };
+  }
+
+  var SECTIONS = [
+    { id: 'overview', title: 'Overview', group: 'Review', render: overview, count: function () { return OV.rows.filter(function (r) { return dsIn(r[iLabel]); }).length; } },
+    { id: 'actions', title: 'Action list', group: 'Review', render: actionsSection, count: function () { return actionRows().length; } },
+    { id: 'message', title: 'Provider message', group: 'Review', render: message },
+    { id: 'checklist', title: 'Checklist', group: 'Review', sheet: 'Review_vs_decisions', render: checklist, count: function () {
+      var RV = sheet('Review_vs_decisions'), at = col(RV, 'Affected datasets');
+      return RV.rows.filter(function (r) { return dsIn(r[at], 'contains'); }).length; } },
+    { id: 'corrections', title: 'Corrections', group: 'What changed', sheet: 'Corrections', render: corrections, count: function () {
+      var C = sheet('Corrections'), at = col(C, 'datasets');
+      return C.rows.filter(function (r) { return dsIn(r[at], 'lines'); }).length; } },
+    { id: 'changes', title: 'Changes applied', group: 'What changed', render: changes, count: countBy('Changes Applied', 'Dataset') },
+    { id: 'deleted', title: 'Deleted', group: 'What changed', sheet: 'Deleted', render: plainTable('Deleted', 'Deleted', 'Every row, cell, column or sheet the meta model or a calculator removed from a dataset, with its content and why.', { empty: 'Nothing was removed from these datasets.' }), count: countBy('Deleted', 'Dataset') },
+    { id: 'structure', title: 'Structure', group: 'Activity maps', sheet: 'Structure', render: plainTable('Structure', 'Structure', 'Each activity: its products and inputs, amount, unit, price and the 6 mandatory properties.', { status: ['6 mandatory'] }), count: countBy('Structure', 'Dataset') },
+    { id: 'naming', title: 'Naming', group: 'Activity maps', sheet: 'Naming_check', render: plainTable('Naming_check', 'Naming', 'The activity name, the products and the inputs, each with its status.'), count: countBy('Naming_check', 'Dataset') },
+    { id: 'emissions', title: 'Emissions', group: 'Activity maps', sheet: 'Emissions', render: plainTable('Emissions', 'Emissions', 'The elementary flows with their compartment and subcompartment.'), count: countBy('Emissions', 'Dataset') },
+    { id: 'properties', title: 'Properties', group: 'Activity maps', sheet: 'Properties_check', render: plainTable('Properties_check', 'Properties', 'Each product × the mandatory properties and price, with the property equations.'), count: countBy('Properties_check', 'Dataset') },
+    { id: 'facts', title: 'Facts', group: 'Activity maps', sheet: 'Facts', render: plainTable('Facts', 'Facts', 'The facts the comments are built from, and where each comes from.'), count: countBy('Facts', 'Dataset') },
+    { id: 'findings', title: 'All findings', group: 'Record', sheet: 'All findings', render: plainTable('All findings', 'All findings', 'Every finding of every dataset, for the record.', { dsName: 'label', status: ['severity'], hide: ['model_severity'] }), count: countBy('All findings', 'label') }
+  ];
+  // A section drawn from one sheet is shown only when the workbook has it:
+  // the review keeps Verdict, Action_list and Changes Applied, and an older
+  // review may still carry the rest.
+  SECTIONS = SECTIONS.filter(function (s) { return !s.sheet || S[s.sheet]; });
+  function countBy(name, column) {
+    return function () {
+      var sh = sheet(name), at = col(sh, column);
+      return at < 0 ? sh.rows.length : sh.rows.filter(function (r) { return dsIn(r[at]); }).length;
+    };
+  }
+
+  // ── chrome ────────────────────────────────────────────────────────────
+  function drawNav() {
+    var nav = document.getElementById('nav'), group = '';
+    nav.replaceChildren();
+    SECTIONS.forEach(function (s) {
+      if (s.group !== group) { group = s.group; nav.appendChild(h('div', { class: 'group' }, group)); }
+      var n = s.count ? s.count() : null;
+      nav.appendChild(h('a', { href: '#' + s.id, class: state.section === s.id ? 'on' : '' }, s.title, n == null ? null : h('span', { class: 'n' }, n)));
+    });
+  }
+  function render() {
+    var main = document.getElementById('main');
+    var s = SECTIONS.filter(function (x) { return x.id === state.section; })[0] || SECTIONS[0];
+    main.replaceChildren();
+    s.render(main);
+    drawNav();
+  }
+  function fromHash() {
+    var id = (location.hash || '').replace(/^#/, '');
+    state.section = SECTIONS.some(function (s) { return s.id === id; }) ? id : 'overview';
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  document.getElementById('title').textContent = 'Review — ' + D.project;
+  document.getElementById('sub').textContent = plural(DATASETS.length, 'dataset') + ' · from ' + D.workbook + ', saved ' + D.written;
+  var dsSel = document.getElementById('ds');
+  DATASETS.slice().sort().forEach(function (d) { dsSel.appendChild(h('option', { value: d }, d)); });
+  dsSel.value = state.ds;
+  dsSel.onchange = function () { setDataset(this.value); };
+  var q = document.getElementById('q'), qTimer = null;
+  q.oninput = function () { clearTimeout(qTimer); qTimer = setTimeout(function () { state.q = q.value; render(); }, 160); };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === '/' && document.activeElement !== q && !/input|textarea|select/i.test(document.activeElement.tagName)) { e.preventDefault(); q.focus(); }
+    if (e.key === 'Escape' && document.activeElement === q) { q.value = ''; state.q = ''; render(); }
+  });
+  var theme = store.get('review-theme');
+  if (theme) document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('theme').onclick = function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark' ||
+      (!document.documentElement.getAttribute('data-theme') && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var next = dark ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    store.set('review-theme', next);
+  };
+  // Printing gives the overview, the action list and the message together.
+  var printing = false;
+  function printAll() {
+    if (printing) return;
+    printing = true;
+    var main = document.getElementById('main');
+    main.replaceChildren();
+    overview(main); actionsSection(main); message(main);
+  }
+  window.addEventListener('beforeprint', printAll);
+  window.addEventListener('afterprint', function () { printing = false; render(); });
+  document.getElementById('print').onclick = function () { printAll(); window.print(); };
+  window.addEventListener('hashchange', fromHash);
+  fromHash();
+})();
+</script>
+</body>
+</html>

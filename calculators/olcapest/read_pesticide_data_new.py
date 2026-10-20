@@ -68,6 +68,63 @@ COMPARTMENT_MAP = {
     SURFACE_WATER_SUBC: 'water',
 }
 
+# A SimaPro export names a bought pesticide "Atrazine {RoW}| atrazine
+# production | Cut-off, S"; the tool knows the substance, "Atrazine".  The
+# pipeline's prepare pass renames it first (meta_model_new.simapro_product,
+# the same rule), but run without it -- run_three_models.py, or the prepare
+# step left out -- this step reads the provider's names, so it reads the
+# product off the name itself: unread, the pesticide got no emission at all.
+_SIMAPRO_NAME = re.compile(r'^\s*(?P<product>[^{|]+?)\s*\{[^}]*\}\s*\|')
+
+
+def substance_name(name) -> str:
+    """The substance a flow name carries: a SimaPro name's product, else the name."""
+    match = _SIMAPRO_NAME.match(str(name))
+    return match.group('product').strip().rstrip(',').strip() if match else str(name).strip()
+
+
+def _words(text) -> list:
+    return [w for w in re.split(r'[^a-z0-9]+', str(text).lower()) if w]
+
+
+def _contains(longer: list, shorter: list) -> bool:
+    n = len(shorter)
+    return n > 0 and any(longer[i:i + n] == shorter for i in range(len(longer) - n + 1))
+
+
+def crop_class(crop_name: str, crop_mapping: dict):
+    """The tool's crop class (class_C) of an activity, or None."""
+    # 1. Exact match in user overrides
+    if crop_name in CROP_CLASS_OVERRIDES:
+        return CROP_CLASS_OVERRIDES[crop_name]
+    # 2. Substring match in user overrides (key appears anywhere in activity name)
+    cn_lower = crop_name.lower()
+    for key, cls in CROP_CLASS_OVERRIDES.items():
+        if key.lower() in cn_lower:
+            return cls
+    # 3. Exact match in CLASSIFICATION crop_mapping
+    if crop_name in crop_mapping:
+        return crop_mapping[crop_name]
+    for suffix in (' production', ''):
+        test = crop_name.replace(' production', '').replace(' Production', '') + suffix
+        if test in crop_mapping:
+            return crop_mapping[test]
+    # 4. Fuzzy match via containment -- of whole words: "Oat" is not the crop
+    #    of a "cashmere goat production"
+    cn_words = _words(crop_name)
+    for activity_name, class_c in crop_mapping.items():
+        an_words = _words(activity_name)
+        if _contains(an_words, cn_words) or _contains(cn_words, an_words):
+            return class_c
+    # 5. Fuzzy match ignoring spaces: "sugarbeet" for "sugar beet" -- a run of
+    #    whole words written together
+    runs = {''.join(cn_words[i:j]) for i in range(len(cn_words))
+            for j in range(i + 1, len(cn_words) + 1)}
+    for activity_name, class_c in crop_mapping.items():
+        if ''.join(_words(activity_name)) in runs:
+            return class_c
+    return None
+
 # ── Geography helpers ─────────────────────────────────────────────────────────
 _GEOGRAPHY_TO_UN_REGION = {
     'GLO': 'GLO',
@@ -439,39 +496,14 @@ def main(tool_data=None, _input_path=None, _output_path=None):
         return result
 
     def get_class_C(crop_name: str):
-        # 1. Exact match in user overrides
-        if crop_name in CROP_CLASS_OVERRIDES:
-            return CROP_CLASS_OVERRIDES[crop_name]
-        # 2. Substring match in user overrides (key appears anywhere in activity name)
-        cn_lower = crop_name.lower()
-        for key, cls in CROP_CLASS_OVERRIDES.items():
-            if key.lower() in cn_lower:
-                return cls
-        # 3. Exact match in CLASSIFICATION crop_mapping
-        if crop_name in crop_mapping:
-            return crop_mapping[crop_name]
-        for suffix in (' production', ''):
-            test = crop_name.replace(' production', '').replace(' Production', '') + suffix
-            if test in crop_mapping:
-                return crop_mapping[test]
-        # 4. Fuzzy match via substring containment
-        for activity_name, class_c in crop_mapping.items():
-            an_lower = activity_name.lower()
-            if cn_lower in an_lower or an_lower in cn_lower:
-                return class_c
-        # 5. Fuzzy match ignoring spaces
-        cn_nospace = cn_lower.replace(' ', '').replace('-', '')
-        for activity_name, class_c in crop_mapping.items():
-            an_nospace = activity_name.lower().replace(' ', '').replace('-', '')
-            if cn_nospace in an_nospace or an_nospace in cn_nospace:
-                return class_c
-        return None
+        return crop_class(crop_name, crop_mapping)
 
     def tool_name_for(name: str) -> str:
         """The tool's name for a dataset's emission name."""
         return _synonyms.get(str(name).strip().lower(), str(name))
 
     def lookup_pest_class(name: str, cas: str = '') -> str | None:
+        name = substance_name(name)
         cls = pesticide_mapping.get(name) or _pest_lower.get(name.lower())
         if cls:
             return cls
@@ -535,7 +567,7 @@ def main(tool_data=None, _input_path=None, _output_path=None):
         applied: dict[str, float] = {}
         applied_class: dict[str, str] = {}
         for _, row in df_non_env.iterrows():
-            name = str(row.get(PESTICIDE_NAME_COL, '')).strip()
+            name = substance_name(row.get(PESTICIDE_NAME_COL, ''))
             if not name:
                 continue
             cls = lookup_pest_class(name)
@@ -614,7 +646,7 @@ def main(tool_data=None, _input_path=None, _output_path=None):
     if not df_non_env.empty and not df_pest_rows.empty:
         dose: dict[tuple, float] = {}
         for _, row in df_non_env.iterrows():
-            name = str(row.get(PESTICIDE_NAME_COL, '')).strip()
+            name = substance_name(row.get(PESTICIDE_NAME_COL, ''))
             if not name or lookup_pest_class(name) is None:
                 continue
             amount = pd.to_numeric(row.get(AMOUNT_COL), errors='coerce')
@@ -697,7 +729,7 @@ def main(tool_data=None, _input_path=None, _output_path=None):
                 _emitted_totals[_k] = _emitted_totals.get(_k, 0.0) + float(_a)
 
         for _, _row in df_non_env.iterrows():
-            _name = str(_row.get(PESTICIDE_NAME_COL, '')).strip()
+            _name = substance_name(_row.get(PESTICIDE_NAME_COL, ''))
             if not _name:
                 continue
             _cls = lookup_pest_class(_name)

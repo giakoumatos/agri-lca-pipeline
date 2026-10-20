@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import glob
+import json
 import argparse
 import subprocess
 
@@ -57,10 +58,19 @@ sys.path.insert(0, _ROOT)
 _BASE_DIR = _ROOT
 sys.path.insert(0, _BASE_DIR)
 
-from config_new_datasets import FO_DIESEL_INTENSITIES, PIPELINE, PIPELINE_PYTHON
+from config_new_datasets import (FO_DIESEL_INTENSITIES, MASTER_DATA_LOOKUP_FILE,
+                                 PIPELINE, PIPELINE_PYTHON)
 
-# The field operations that have a diesel intensity, whatever the geography.
-_FO_WITH_DIESEL = {name for name, _geo in FO_DIESEL_INTENSITIES}
+# The field operations that have a diesel intensity, whatever the geography,
+# and a diesel flow in the master data -- Agri Diesel writes no diesel row for
+# one without.
+try:
+    with open(MASTER_DATA_LOOKUP_FILE, encoding='utf-8') as _fh:
+        _MASTER_DATA_FLOWS = set(json.load(_fh))
+except (OSError, ValueError):
+    _MASTER_DATA_FLOWS = set()
+_FO_WITH_DIESEL = {name for name, _geo in FO_DIESEL_INTENSITIES
+                   if f'diesel used in {name}' in _MASTER_DATA_FLOWS}
 
 # The four compartments OLCApest distributes a pesticide into.  A substance
 # emitted into some of these AND into something else has been half handled.
@@ -207,8 +217,9 @@ def split_parts(project: str) -> list:
             if not os.path.basename(p).startswith('~$')]
 
 
-def check_split_covers(project: str, books: list) -> list:
-    """Every activity of the project has to appear in the split."""
+def check_split_covers(project: str, books: list, metas: dict | None = None) -> list:
+    """Every activity of the project has to appear in the split.  `metas`:
+    {workbook: its meta sheet} already read, so a workbook is not read twice."""
     split = split_parts(project)
     if not split:
         return []
@@ -222,10 +233,15 @@ def check_split_covers(project: str, books: list) -> list:
 
     expected = set()
     for book in books:
-        try:
-            meta = pd.read_excel(book, sheet_name='meta')
-        except Exception:
-            continue
+        if metas is not None:
+            meta = metas.get(book)
+            if meta is None:
+                continue
+        else:
+            try:
+                meta = pd.read_excel(book, sheet_name='meta')
+            except Exception:
+                continue
         expected |= set(meta['activityName'].dropna().astype(str))
 
     missing = expected - in_split
@@ -323,14 +339,18 @@ def _check_mass(out_exchanges, in_exchanges) -> list:
     return problems
 
 
-def check_source(source: str | None) -> list:
-    """Rows in the INPUT workbook that the pipeline has to throw away."""
+def check_source(source: str | None, sheets: dict | None = None) -> list:
+    """Rows in the INPUT workbook that the pipeline has to throw away.
+    `sheets`: the workbook already read, so it is not read again."""
     if not source or not source.lower().endswith(('.xlsx', '.xls')):
         return []
-    try:
-        frame = pd.read_excel(source, sheet_name='exchanges')
-    except Exception:
-        return []
+    if sheets is not None and 'exchanges' in sheets:
+        frame = sheets['exchanges']
+    else:
+        try:
+            frame = pd.read_excel(source, sheet_name='exchanges')
+        except Exception:
+            return []
     junk = int(frame.isna().all(axis=1).sum())
     if {'activityName', 'name'} <= set(frame.columns):
         junk = int((frame.isna().all(axis=1)
@@ -341,7 +361,8 @@ def check_source(source: str | None) -> list:
 
 def check_report(project: str) -> list:
     """The converter's own inconsistency report should be empty."""
-    path = os.path.join(_BASE_DIR, 'output', project,
+    from config_new_datasets import review_dir
+    path = os.path.join(review_dir(os.path.join(_BASE_DIR, 'output', project)),
                         'master_data_inconsistencies.xlsx')
     if not os.path.isfile(path):
         return []
@@ -354,7 +375,7 @@ def check_report(project: str) -> list:
     # One line per kind: a blank property and an unknown flow id are different
     # problems, and lumping them under "self-generated id" misnamed the first.
     counts = frame['type'].astype(str).value_counts() if 'type' in frame else {}
-    return [f'{n} {kind} issue(s) -- see master_data_inconsistencies.xlsx'
+    return [f'{n} {kind} issue(s) -- see review/master_data_inconsistencies.xlsx'
             for kind, n in sorted(counts.items())]
 
 
@@ -469,6 +490,7 @@ def verify(project: str, details: bool, fix: bool) -> tuple:
 
     failed = 0
     needs = []           # (filename, first step to re-run)
+    metas = {}           # each workbook's meta sheet, for the split check
     for book in books:
         name = os.path.basename(book)
         try:
@@ -477,6 +499,7 @@ def verify(project: str, details: bool, fix: bool) -> tuple:
             print(f'    {name[:60]:<62} UNREADABLE ({exc})')
             failed += 1
             continue
+        metas[book] = sheets.get('meta')
 
         source = source_of(project, book)
         source_sheets = None
@@ -490,7 +513,7 @@ def verify(project: str, details: bool, fix: bool) -> tuple:
             'complete':  check_complete(sheets),
             'fresh':     check_fresh(project, book),
             'integrity': check_integrity(sheets, source_sheets),
-            'source':    check_source(source),
+            'source':    check_source(source, source_sheets),
         }
         if source is None:
             groups['source'] = ['no input dataset of this name -- the pipeline '
@@ -525,7 +548,7 @@ def verify(project: str, details: bool, fix: bool) -> tuple:
                 needs.append((os.path.basename(source),
                               'spold_converter_new.py'))
 
-    for item in check_split_covers(project, books):
+    for item in check_split_covers(project, books, metas):
         print(f'    [split]  {item}')
         failed += 1
     for item in check_report(project):

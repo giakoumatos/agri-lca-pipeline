@@ -38,31 +38,43 @@ PIPELINE_DIR      = os.path.join(BASE_DIR, 'pipeline')
 #                 properties (rebuilt by the build_* scripts after a release)
 #   models/       the calculators' reference data: the OLCA-Pest mapping tool,
 #                 the FO geography map, the EUR2005 price model
-#   review/       the internal review checklist, and the decisions remembered
-#                 from your answers (shared by every project)
+#   review/       the internal review checklist
 CONFIG_DIR       = os.path.join(BASE_DIR, 'config')
 MASTER_DATA_DIR  = os.path.join(CONFIG_DIR, 'master_data')
 MODELS_DATA_DIR  = os.path.join(CONFIG_DIR, 'models')
 REVIEW_DATA_DIR  = os.path.join(CONFIG_DIR, 'review')
 CHECKLIST_FILE   = os.path.join(REVIEW_DATA_DIR, 'agri_internal_review_checklist.xlsx')
-DECISIONS_FILE   = os.path.join(REVIEW_DATA_DIR, 'meta_model_decisions.json')
 PRICE_MODEL_FILE = os.path.join(MODELS_DATA_DIR, 'price_converter_model.json')
 
 # The meta model's outputs sit with the datasets: each project's review
-# workbook in output/<project>/.  The decisions remembered from your answers
-# are reference knowledge, in config/review/ (DECISIONS_FILE above).
+# workbook in output/<project>/, which also keeps the answers that last.
 # META_OUTPUT_DIRNAME is the folder the outputs used to live in, kept only so
 # a leftover one is never taken for a project.
 META_OUTPUT_DIRNAME = 'meta_output'
 META_OUTPUT_DIR     = os.path.join(BASE_DIR, 'output')
 REVIEW_SUFFIX       = ' review.xlsx'
+# What the pipeline writes about a project that is not a dataset -- the review
+# workbook and its page, the deletions log, the converter's report, the
+# calculation fingerprints -- in a folder of its own, apart from the datasets:
+# output/<project>/review/.
+REVIEW_DIRNAME      = 'review'
+
+
+def review_dir(project_dir: str, create: bool = False) -> str:
+    """output/<project>/review/ of a project's folder."""
+    path = os.path.join(project_dir, REVIEW_DIRNAME)
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
 
 
 def is_review_workbook(path: str) -> bool:
-    """The project's review workbook ('<project> review.xlsx' in its folder),
-    which sits beside the datasets but is not one."""
-    folder = os.path.basename(os.path.dirname(os.path.abspath(path)))
-    return os.path.basename(path) == folder + REVIEW_SUFFIX
+    """The project's review workbook ('<project> review.xlsx'), in its review
+    folder -- or, written by an earlier version, beside the datasets."""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(folder) == REVIEW_DIRNAME:
+        folder = os.path.dirname(folder)
+    return os.path.basename(path) == os.path.basename(folder) + REVIEW_SUFFIX
 
 # Whether the meta model APPLIES its automatic corrections when it runs as a
 # pipeline step (--batch).  True leaves finished datasets behind: the model's
@@ -78,6 +90,20 @@ META_APPLY_IN_PIPELINE = True
 # runs the meta model in batch before and after the three calculators
 # (no window), so the order of the two jobs does not matter.
 RUN_META_IN_PIPELINE = False
+
+# The review that opens when a run ends (or from the meta model): the HTML
+# review window (meta_model/review_app.py -- what needs you, the corrections,
+# every change marked word by word, and the review page with the checks), or,
+# with False, the Tkinter review window as before.  Choosing the datasets and
+# running stay in the chooser and the terminal either way.  The HTML window
+# falls back to the Tkinter one by itself when it cannot open; --tk on the
+# command line asks for the Tkinter one for that run.
+HTML_REVIEW = True
+
+# Where the HTML review shows itself: 'auto' (its own window when pywebview
+# is installed, else a Microsoft Edge app window, else the default browser),
+# 'webview', 'edge' or 'browser'.
+REVIEW_WINDOW = 'auto'
 
 # ── Input datasets directory ──────────────────────────────────────────────────
 # PROJECT_NAME is derived from the input folder name so all outputs land under
@@ -113,6 +139,9 @@ AGRI_DIESEL_OUTPUT_FILE = PIPELINE_OUTPUT_FILE
 AGRI_DIESEL_SPLIT_DIR   = os.path.join(OUTPUT_ROOT_DIR, 'crop_datasets_new')
 AGRI_DIESEL_CHUNK_SIZE  = 50
 FO_GEO_MAPPING_FILE          = os.path.join(MODELS_DATA_DIR, 'fo_geography_map.csv')
+# The emission models each project uses (water, nitrogen, phosphorus): not
+# verified models, so set per project -- none for a project not listed.
+EMISSION_MODELS_FILE         = os.path.join(MODELS_DATA_DIR, 'emission_models.json')
 
 # ── Diesel model: the three cases ────────────────────────────────────────────
 # Per field operation (FO), in this order:
@@ -286,6 +315,12 @@ FO_DIESEL_INTENSITIES = {
 # link to the SAME product instead of getting a fresh, disconnected id.
 MASTER_DATA_LOOKUP_FILE = os.path.join(MASTER_DATA_DIR, 'master_data_lookup.json')
 
+# Field operations outside the scope of the diesel project: they get no
+# "diesel used in ..." row, and one left by an earlier run is dropped.
+DIESEL_OUT_OF_SCOPE_FOS = (
+    'weed control, by brush cutter, pasture',
+)
+
 # Classification block (By-product classification + CPC code) for each of the
 # same custom flows, needed to declare them in a dataset's <usedUserMasterData>
 # section -- without it, ecoEditor rejects the file as using "non-ecoinvent
@@ -353,6 +388,9 @@ CROP_CLASS_OVERRIDES = {
     'clementine':   'Citrus fruit trees',
     'orange':       'Citrus fruit trees',
     'minor citrus': 'Citrus fruit trees',
+    # A Pooideae grass (Agropyron); "wheat" inside "wheatgrass" gave it this
+    # class until the lookup took whole words only.
+    'wheatgrass':   'Pooideae',
 }
 
 # ── OLCApest substance synonyms, PER PROJECT ────────────────────────────────
@@ -671,7 +709,7 @@ def describe_cell(row, column: str) -> str:
 
 
 def deletions_path(project_dir: str) -> str:
-    return os.path.join(project_dir, DELETIONS_FILENAME)
+    return os.path.join(review_dir(project_dir), DELETIONS_FILENAME)
 
 
 def record_deletions(dataset_path: str, step: str, sheet: str, rows, reason: str) -> None:
@@ -705,6 +743,7 @@ def record_deletions(dataset_path: str, step: str, sheet: str, rows, reason: str
                                      'reason': reason, 'deleted': item, 'first_deleted': stamp})
         entry['last_deleted'] = stamp
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as fh:
             json.dump(log, fh, indent=1, ensure_ascii=False)
     except OSError as exc:
@@ -777,7 +816,8 @@ def calculation_fingerprint(workbook_path: str) -> str:
 
 
 def _fingerprints_path(project: str) -> str:
-    return os.path.join(BASE_DIR, 'output', project, CALCULATION_FINGERPRINTS)
+    return os.path.join(review_dir(os.path.join(BASE_DIR, 'output', project)),
+                        CALCULATION_FINGERPRINTS)
 
 
 def _output_workbook(project: str, filename: str) -> str:
@@ -798,6 +838,7 @@ def save_fingerprints(project: str, files: list) -> None:
         workbook = _output_workbook(project, name)
         if os.path.isfile(workbook):
             known[os.path.basename(workbook)] = calculation_fingerprint(workbook)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8') as fh:
         json.dump(known, fh, indent=1, sort_keys=True)
 

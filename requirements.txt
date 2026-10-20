@@ -7,5 +7,9 @@ openpyxl==3.1.5
 lxml==6.1.2
 pyecospold==4.0.1
 tkinterdnd2==0.6.2
+# the spelling check of the comments (meta_model/comment_checks.py; without it, skipped)
+pyspellchecker==0.9.1
+# the HTML review in a window of its own (optional: without it, an Edge app window)
+#   .venv\Scripts\python.exe -m pip install pywebview==6.2.1
 # code checks (optional): .venv\Scripts\python.exe -m pyflakes calculators meta_model spold pipeline
 pyflakes==4.0.3

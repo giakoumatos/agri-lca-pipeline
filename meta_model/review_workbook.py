@@ -10,40 +10,30 @@ team's two review skills (checkdataset and livestock-ecoinvent-check): a
 written verdict and a severity-ordered action list in which each distinct
 error appears once, with every dataset it affects.
 
-    output/<project>/<project> review.xlsx      (beside the datasets)
+    output/<project>/review/<project> review.xlsx      (apart from the datasets)
+    output/<project>/review/<project> review.html      (the same review as a page to read
+                                                 and share -- review_html.py)
 
-The layout is the livestock-ecoinvent-check skill's report; the verdict and
-checklist sheets are drawn by consolidate_reviews.py (copied unchanged from
-the checkdataset skill) from a results.json-shaped dict per dataset:
+The verdict is drawn by consolidate_reviews.py (copied unchanged from the
+checkdataset skill) from a results.json-shaped dict per dataset.  A reader
+gets three sheets; the rest of what the skills' format draws repeats the
+datasets or the Action_list and is not kept:
 
   Verdict              on top, the message to the data provider -- what was
                        corrected, what is still needed (provider_message.py);
                        then per-dataset status, common to all, must fix,
                        decisions, resolved -- the written verdict, as the first sheet
-  Activities overview  each dataset by name, with counts per severity and a verdict
   Action_list          #, Severity, Area, Issue, Detail -- one row per distinct
-                       error, with its datasets, in severity order; and the
-                       INPUT: `your_fix` answers it for every dataset on the row
-                       (`choices`, `proposed_fix`)
-  Structure            each activity: REF / BYPROD / INPUT, amount, unit, price,
-                       the 6 mandatory properties
-  Naming_check         the activity name, products and inputs, each with its status
-  Emissions            the elementary flows, compartment / subcompartment, status
-  Properties_check     each product x the 6 mandatory properties and price,
-                       with the property equations
-  Facts                the facts the comments are built from, per activity, and
-                       where each comes from: the provider's facts sheet or the
-                       dataset itself (meta_facts.py)
-  Review_vs_decisions  one row per failing checklist item, with its datasets
-  Checklist status     every row of the internal review checklist x dataset
-  Changes Applied      everything written to the datasets (append-only)
-  Deleted              every row, cell, column or sheet the meta model or a
-                       calculator removed from a dataset, with its content and
-                       why (from deletions_log.json beside the datasets)
-  Corrections          INPUT -- the cell changes the model makes, one row per
-                       distinct before -> after, `apply` = no rejects it everywhere
-  All findings         every finding of every dataset, for the record
-  _log, _register      (hidden) the change log and the corrections register
+                       error or decision, with its datasets, in severity order;
+                       and the INPUT: `your_fix` answers it for every dataset on
+                       the row (`choices`, `proposed_fix`)
+  Changes Applied      everything written to the datasets (append-only), and
+                       every row, cell, column or sheet a step removed, with its
+                       content and why (from deletions_log.json beside the datasets)
+
+Hidden, read back by the pipeline: Activities overview (each dataset's name),
+_decisions (the decisions put to the review -- add_decisions), _answers, _log
+and _register (the change log and the corrections register).
 
 "Same error": the same field, the same issue and the same current value, and
 it is answered ONCE for every dataset it affects.  Only where the answer
@@ -59,6 +49,7 @@ Fixed findings are not action items: they are in Changes Applied.
 
 import os
 import re
+import hashlib
 import collections
 from datetime import datetime
 
@@ -74,6 +65,11 @@ CHECKLIST_SHEETS = (('Checks', 'Checks'), ('agri related checks', 'agri'))
 ACTION_SHEET = 'Action_list'
 CORRECTIONS_SHEET = 'Corrections'
 CHANGES_SHEET = 'Changes Applied'
+# Hidden: answers given per dataset (finding key -> answer).  The Action_list
+# holds one answer per row, these one per dataset, and they win where both
+# are given; answers that set a dataset's own values are kept here after they
+# are applied, so a full run from the input applies them again.
+ANSWERS_DATA = '_answers'
 
 SEV_ORDER = {'Critical': 0, 'High': 1, 'Verify': 2, 'Medium': 3, 'Decision': 4, 'Low': 5}
 SEV_FILL = {'Critical': 'FFC7CE', 'High': 'FFD966', 'Verify': 'FFF2CC',
@@ -97,8 +93,9 @@ MODEL_CHECKED_ROWS = (
     '9 (Checks) / 5 (agri)', '85 (Checks)', '48 (Checks)',
 )
 from skill_checks import CHECKED_ROWS as _SKILL_ROWS     # the ported skill checks
-from skill_checks import MANDATORY_PROPERTIES
-MODEL_CHECKED_ROWS = tuple(dict.fromkeys(MODEL_CHECKED_ROWS + _SKILL_ROWS))
+import input_outputs                                      # every input with its outputs
+MODEL_CHECKED_ROWS = tuple(dict.fromkeys(MODEL_CHECKED_ROWS + _SKILL_ROWS
+                                         + input_outputs.CHECKED_ROWS))
 
 
 # Errors whose answer depends on the dataset's own figures -- each crop has
@@ -109,8 +106,15 @@ DATASET_SPECIFIC_KINDS = (
     'yield line missing',
     'the dates and timePeriodComment disagree',
     'stated allocation factor differs from the computed one',
+    'allocation sources not named',     # the answer is the comment, with this dataset's factors
     'the dates do not cover the generalComment period',
-)
+    # the correct amounts are each dataset's: its own irrigation, fertiliser, land
+    'amount contradicts its comment',
+    # a comment's figures against the dataset's own amounts
+    'calculation in a comment does not add up',
+    'figure in the comment differs from the amount',
+    'comment says zero, the amount is not',
+) + tuple(kind.lower() for kind in input_outputs.DATASET_SPECIFIC_KINDS)  # compared lowercased
 
 
 # The Checks rows of each metadata field (the checkdataset skill's
@@ -169,8 +173,33 @@ def _model():
     return meta_model_new
 
 
+def _writing_path(path: str) -> str:
+    """Where a review is written before it replaces the one in place (a '~'
+    name, which the pipeline never takes for a dataset)."""
+    return os.path.join(os.path.dirname(path), '~writing ' + os.path.basename(path))
+
+
+def _save_atomically(wb, path: str) -> None:
+    """Save the workbook whole or not at all: written beside it, then swapped
+    in.  A write cut short (a crash, a window killed mid-save) leaves the
+    review as it was -- written in place, it left a broken file, and the next
+    run read no history from it and wrote the review afresh without any."""
+    temp = _writing_path(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        wb.save(temp)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+
+
 def review_path(project: str) -> str:
-    return os.path.join(_model().meta_output_dir(project), f'{project} review.xlsx')
+    """output/<project>/review/<project> review.xlsx -- apart from the datasets.
+    Asking for it creates nothing: the folder is made when it is written."""
+    from config_new_datasets import review_dir
+    return os.path.join(review_dir(_model().meta_output_dir(project, create=False)),
+                        f'{project} review.xlsx')
 
 
 def fill(color: str) -> PatternFill:
@@ -263,14 +292,36 @@ def _cell_keys(value) -> list:
     return [k.strip() for k in str(value or '').splitlines() if k.strip()]
 
 
+# Files read once per run, not once per question asked of them: the register,
+# the approvals, the rejections, the history and the answers are all read from
+# the same review, and every dataset twice while it is written.  Keyed on the
+# file's time and size, so a file written since is read afresh.
+_READ_CACHE: dict = {}
+
+
+def _cached_read(path: str, what, read):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    key = (path, what, info.st_mtime_ns, info.st_size)
+    if key not in _READ_CACHE:
+        if len(_READ_CACHE) > 256:
+            _READ_CACHE.clear()
+        _READ_CACHE[key] = read()
+    return _READ_CACHE[key]
+
+
 def _read_sheet(project: str, sheet: str) -> pd.DataFrame:
     path = review_path(project)
-    if not os.path.isfile(path):
-        return pd.DataFrame()
-    try:
-        return pd.read_excel(path, sheet_name=sheet, dtype=object)
-    except Exception:
-        return pd.DataFrame()
+
+    def read():
+        try:
+            return pd.read_excel(path, sheet_name=sheet, dtype=object)
+        except Exception:
+            return pd.DataFrame()
+    frame = _cached_read(path, sheet, read)
+    return pd.DataFrame() if frame is None else frame.copy()
 
 
 def resolve_answer(typed, choices, proposal) -> str | None:
@@ -315,16 +366,27 @@ def load_answers(project: str) -> dict:
         keys = _cell_keys(row.get('keys'))
         for key in keys:
             answers[key] = value
-        if keys:
-            _project, _, after = keys[0].partition('||')
-            dataset, _, rest = after.partition('|')
-            column, kind = model.split_key_rest(rest)
-            try:
-                model.remember_decision(column, kind, row.get('current_value'), value,
-                                        project, dataset)
-            except Exception:
-                pass
+    # Answers given per dataset are the more specific.
+    answers.update(key_answers(project))
     return answers
+
+
+def key_answers(project: str) -> dict:
+    """{finding key: answer} given per dataset, in the hidden _answers sheet."""
+    frame = _read_sheet(project, ANSWERS_DATA)
+    if frame.empty or not {'key', 'answer'} <= set(frame.columns):
+        return {}
+    model = _model()
+    return {str(r['key']): str(r['answer']) for _, r in frame.iterrows()
+            if not model._blank(r.get('key')) and not model._blank(r.get('answer'))}
+
+
+def _write_answers_sheet(wb, answers: dict) -> None:
+    if ANSWERS_DATA in wb.sheetnames:
+        del wb[ANSWERS_DATA]
+    ws = _sheet(wb, ANSWERS_DATA, ['key', 'answer'],
+                [[k, v] for k, v in sorted(answers.items())], [80, 80])
+    ws.sheet_state = 'hidden'
 
 
 def load_approvals(project: str) -> dict:
@@ -528,6 +590,156 @@ def _only_new(history: pd.DataFrame, rows: list) -> list:
             fresh.append(row)
             last[key] = squash(_text(row.get('after')))
     return fresh
+
+
+# ── Decisions the review adds ───────────────────────────────────────────────
+# What no check raises but a reviewer has to decide -- a figure the provider's
+# report gives that the dataset lacks, a modelling choice -- kept in the hidden
+# _decisions sheet and brought into every run as a finding
+# (meta_model_new.decision_route): an Action_list row like any other, answered
+# in `your_fix`, applied by the next run, logged in Changes Applied.  Once
+# applied it is `decided` here and leaves the Action_list; answered "ask the
+# data provider" it stays open and goes into the message to the provider.
+
+DECISIONS_SHEET = '_decisions'
+DECISION_COLUMNS = ('id', 'dataset', 'activity', 'field', 'issue', 'severity', 'why', 'found',
+                    'proposed_fix', 'choices', 'request', 'audience', 'status', 'answer',
+                    'added', 'decided')
+# The review's severities as the model's: a decision with choices is a
+# Decision (severity_of), without them a Medium.
+_MODEL_SEVERITY = {'Critical': 'BLOCKING', 'High': 'WARNING', 'Medium': 'ACCEPTABLE_FOR_NOW',
+                   'Decision': 'ACCEPTABLE_FOR_NOW', 'Verify': 'INFO', 'Low': 'INFO'}
+# One option per line of `choices`: "value || why".
+_OPTION_SEP = '||'
+
+
+def decisions(project: str) -> list:
+    """The project's decisions, as saved in its review workbook."""
+    rows = []
+    for _, row in _read_sheet(project, DECISIONS_SHEET).iterrows():
+        entry = {c: _text(row.get(c)).strip() for c in DECISION_COLUMNS}
+        if entry['id'] and entry['dataset'] and entry['field']:
+            rows.append(entry)
+    return rows
+
+
+def _options(choices) -> list:
+    """[(label, value)] of a decision's choices -- the Finding's options."""
+    options = []
+    for line in str(choices or '').splitlines():
+        value, _, label = line.partition(_OPTION_SEP)
+        if value.strip():
+            options.append((label.strip() or value.strip(), value.strip()))
+    return options
+
+
+def decision_findings(project: str, dataset: str, sheets: dict, applied: dict | None = None,
+                      answers: dict | None = None) -> list:
+    """The open decisions of one dataset, as findings.  One answered and
+    applied in this run is a fixed finding (Changes Applied, not the
+    Action_list); one sent to the provider stays open, with its request."""
+    model = _model()
+    rows = [d for d in decisions(project) if d['dataset'] == dataset and d['status'] != 'decided']
+    if not rows:
+        return []
+    meta = sheets.get('meta')
+    names = ([str(a).strip() for a in meta['activityName'].dropna() if str(a).strip()]
+             if meta is not None and 'activityName' in meta.columns else [])
+    found = []
+    for d in rows:
+        # A workbook of one activity: the decision is its, whatever the
+        # activity was called when the decision was taken.
+        activity = d['activity']
+        if names and activity not in names and len(set(names)) == 1:
+            activity = names[0]
+        finding = model.Finding(
+            dataset, activity, d['field'], d['found'], '', d['issue'], False,
+            _MODEL_SEVERITY.get(d['severity'], 'ACCEPTABLE_FOR_NOW'), d['why'], '', project,
+            d['proposed_fix'], _options(d['choices']), origin=d['id'])
+        key = model.finding_key(finding)
+        answer = _text((answers or {}).get(key)).strip().lower()
+        if d['audience'] == 'provider' or answer == model.DECISION_TO_PROVIDER:
+            finding.request = d['request']
+        elif key in (applied or {}):
+            finding.fixed = True
+        found.append(finding)
+    return found
+
+
+def settle_decisions(rows: list, applied: dict | None, answers: dict | None) -> list:
+    """The decisions after a run: those whose answer it applied are decided,
+    with the answer; "ask the data provider" makes one the provider's."""
+    model = _model()
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    done = {}
+    for key, value in (applied or {}).items():
+        _project, _, after = str(key).partition('||')
+        part, _, rest = after.partition('|')
+        column, kind = model.split_key_rest(rest)
+        if model.decision_route(column):
+            done[(model.split_key_dataset(part)[0], column, kind)] = (key, value)
+    for d in rows:
+        hit = done.get((d['dataset'], d['field'], d['issue']))
+        if not hit or d['status'] == 'decided':
+            continue
+        key, value = hit
+        description = value[0] if isinstance(value, tuple) else value
+        answer = _text((answers or {}).get(key)).strip() or _text(description)
+        if answer.lower() == model.DECISION_TO_PROVIDER:
+            d['audience'] = 'provider'
+        else:
+            d.update(status='decided', answer=answer, decided=stamp)
+    return rows
+
+
+def _write_decisions_sheet(wb, rows: list) -> None:
+    if DECISIONS_SHEET in wb.sheetnames:
+        del wb[DECISIONS_SHEET]
+    ws = _sheet(wb, DECISIONS_SHEET, list(DECISION_COLUMNS),
+                [[d.get(c, '') for c in DECISION_COLUMNS] for d in rows],
+                [10, 40, 34, 34, 34, 10, 60, 30, 50, 50, 50, 10, 10, 40, 19, 19])
+    ws.sheet_state = 'hidden'
+
+
+def add_decisions(project: str, rows: list) -> int:
+    """
+    Add decisions to the project's review (the Action_list shows them from the
+    next run).  Each row: dataset (the workbook's file name), activity, field
+    ("decision <route>: <target>"), issue, severity, why, found, proposed_fix,
+    choices ("value || why" per line), request (how it reads to the provider);
+    optional id, audience ('provider' sends it to them at once).  A row of an
+    existing id replaces it while it is still open.  Returns how many were
+    added or replaced.
+    """
+    model = _model()
+    path = review_path(project)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f'no review workbook for {project!r}: {path}')
+    current = {d['id']: d for d in decisions(project)}
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    count = 0
+    for row in rows:
+        entry = {c: _text(row.get(c)).strip() for c in DECISION_COLUMNS}
+        if not model.decision_route(entry['field']):
+            raise ValueError(f'{entry["field"]!r}: the field must read "decision <route>: '
+                             f'<target>", route one of {", ".join(model.DECISION_ROUTES)}')
+        # The issue ends a finding key, which splits on its last '|'.
+        entry['issue'] = entry['issue'].replace('|', '/')
+        entry['id'] = entry['id'] or 'D' + hashlib.sha1(
+            '|'.join((entry['dataset'], entry['field'], entry['issue'])).encode('utf-8')).hexdigest()[:8]
+        old = current.get(entry['id'])
+        if old and old['status'] == 'decided':
+            continue
+        entry.update(severity=entry['severity'] or 'Decision', audience=entry['audience'] or 'reviewer',
+                     status='open', answer='', decided='', added=(old or {}).get('added') or stamp)
+        current[entry['id']] = entry
+        count += 1
+    wb = load_workbook(path)
+    _write_decisions_sheet(wb, list(current.values()))
+    _save_atomically(wb, path)
+    return count
+
+
 LOG_SHEET = '_log'
 LOG_COLUMNS = ('when', 'dataset', 'field', 'issue', 'before', 'after', 'by')
 INPUT_COLUMNS = ('proposed_fix', 'choices', 'your_fix', 'how_to_fix', 'current_value', 'keys')
@@ -594,7 +806,8 @@ def _change_rows(committed, applied, answers) -> list:
         column, kind = model.split_key_rest(rest)
         rows.append({'when': stamp, 'dataset': dataset, 'field': column, 'issue': kind,
                      'before': '', 'after': description,
-                     'by': 'your answer' if key in (answers or {}) else 'model (automatic)'})
+                     'by': ('your edit' if kind in (model.your_edits.KIND, model.your_edits.RETIRED_KIND)
+                            else 'your answer' if key in (answers or {}) else 'model (automatic)')})
     return rows
 
 
@@ -608,21 +821,87 @@ def _history(project: str) -> pd.DataFrame:
     return pd.DataFrame(columns=list(LOG_COLUMNS))
 
 
+# ── What the review leaves out ──────────────────────────────────────────────
+# A full stop added, spaces tidied, a word put in the house spelling
+# ("modeled" -> "modelled", "co-product" -> "by-product"): applied, but not
+# listed -- they would bury the changes that mean something -- and no change
+# is dated.  Decided on the text itself, so it holds for every project and
+# for the rows an earlier run logged; the hidden log keeps everything.
+_COSMETIC_ISSUES = ('house wording',)       # the exchange comments' spelling
+
+
+def _plain(text) -> str:
+    """A text with what carries no meaning set aside: the spacing, the final
+    stop, the spelling of a word."""
+    spec = _model().spec
+    return re.sub(r'\s+', ' ', spec.apply_house_wording(spec.tidy_text(text))).strip().rstrip('.').strip()
+
+
+def _substantive_issue(issue) -> str:
+    """The issue without its cosmetic parts ('whitespace; yield line added' ->
+    'yield line added'); '' when nothing else is left."""
+    cosmetic = _model().MINOR_ISSUES + _COSMETIC_ISSUES
+    parts = []
+    for part in str(issue or '').split(';'):
+        kept = [p.strip() for p in part.split('+') if p.strip() and p.strip() not in cosmetic]
+        if kept:
+            parts.append(' + '.join(kept))
+    return '; '.join(dict.fromkeys(parts))
+
+
+def reported_change(row) -> dict | None:
+    """A logged change as the review lists it -- its reason without the
+    cosmetic parts -- or None when the change is only cosmetic."""
+    row = dict(row)
+    issue = _text(row.get('issue')).strip()
+    reason = _substantive_issue(issue)
+    if issue and not reason:
+        return None
+    before, after = _text(row.get('before')), _text(row.get('after'))
+    if (before.strip() or after.strip()) and _plain(before) == _plain(after):
+        return None
+    row['issue'] = reason or issue
+    return row
+
+
+def _reported_history(history: pd.DataFrame) -> pd.DataFrame:
+    rows = [r for r in (reported_change(row) for _, row in history.iterrows()) if r]
+    return pd.DataFrame(rows, columns=history.columns)
+
+
+def _changed_by(by: str, issue: str) -> str:
+    """Who made a change, as Changes Applied says it: only a person's decision
+    (your answer, your edit, a hand edit) -- the pipeline's own corrections
+    need no name in the review (the hidden log keeps it) -- and not again
+    when the reason says it already."""
+    by = str(by or '').strip()
+    if not by or by.startswith('model') or by == 'meta model':
+        return ''
+    if by.startswith('hand edit'):
+        by = 'hand edit'
+    return '' if by.lower() in str(issue).lower() else by
+
+
 def _skill_change(row, labels) -> list:
     """A log row as a Changes Applied row of the skills' format."""
     def text(v):
         return '' if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+    issue = text(row.get('issue'))
+    by = _changed_by(text(row.get('by')), issue)
     return [labels.get(text(row.get('dataset')), text(row.get('dataset'))),
             text(row.get('field')), text(row.get('before')) or '(empty / not present)',
             text(row.get('after')), '',
-            f"{text(row.get('issue'))} -- {text(row.get('by'))}, {text(row.get('when'))}"]
+            f'{issue} -- {by}' if by else issue]
 
 
 def append_changes(project: str, committed: list = (), applied: dict | None = None,
-                   answers: dict | None = None) -> None:
+                   answers: dict | None = None, refresh_page: bool = True) -> None:
     """Add what was just saved to the log and to Changes Applied, leaving the
     rest of the workbook as it is (the review window commits without
-    re-scanning, the pipeline's prepare pass before the final one)."""
+    re-scanning, the pipeline's prepare pass before the final one).
+    `refresh_page` False when the whole review is written again right after
+    (the prepare pass, a re-check's split-Excel edits): the page is then
+    rebuilt with it, and building it here too only costs time."""
     path = review_path(project)
     if not os.path.isfile(path):
         return
@@ -631,7 +910,10 @@ def append_changes(project: str, committed: list = (), applied: dict | None = No
     # register alone turned a fresh 'no' back into 'yes'.
     register = _update_register(_register(project), committed, applied, answers, (),
                                 _typed_before(project)[1])
+    settled = settle_decisions(decisions(project), applied, answers)
     wb = load_workbook(path)
+    if settled:
+        _write_decisions_sheet(wb, settled)
     if LOG_SHEET in wb.sheetnames:
         for row in rows:
             wb[LOG_SHEET].append(['' if row.get(c) is None else str(row.get(c))
@@ -643,53 +925,70 @@ def append_changes(project: str, committed: list = (), applied: dict | None = No
                     min_row=2, values_only=True):
                 if source:
                     labels[str(source)] = str(label)
-        for row in rows:
+        for row in filter(None, map(reported_change, rows)):
             wb[CHANGES_SHEET].append(_skill_change(row, labels))
         _write_register_sheet(wb, register)
         if CORRECTIONS_SHEET in wb.sheetnames:
             _write_corrections_sheet(wb, register, labels)
-    wb.save(path)
+    # What was just written to the datasets, and your edits found: kept for
+    # the next re-check (your_edits.py).
+    _model().your_edits.flush(wb, project)
+    _save_atomically(wb, path)
+    # The review page beside it (review_html.py) shows what was just added.
+    if refresh_page:
+        import review_html
+        review_html.refresh(project, path)
 
 
 def _item_name(column: str) -> str:
     """How an item reads in the Action_list: the flow, not the model's key."""
     column = str(column)
+    route = _model().decision_route(column)
+    if route:
+        return route[1] or column
+    if column.startswith(_model().comment_checks.CELL_PREFIX):
+        return _model().comment_checks.describe(column)
     return column[len('exchange:'):] if column.startswith('exchange:') else column
 
 
 # ── The livestock-ecoinvent-check layout ────────────────────────────────────
 # The skill's report: an Action_list (#, Severity, Area, Issue, Detail) in
-# severity order, and a structure map of each activity -- Structure,
-# Naming_check, Emissions, Properties_check -- with, for a multi-dataset
-# submission, the Activities overview and a Review_vs_decisions checklist.
-# Kept from the model's own review: one Action_list row per distinct error,
-# answered once for every dataset on it, and the Corrections and history.
+# severity order.  Kept from the model's own review: one Action_list row per
+# distinct error, answered once for every dataset on it, and the history.
 
-REVIEW_SHEET = 'Review_vs_decisions'
 # The internal checklist writes Master Data as "MD".
 _MD_RE = re.compile(r'\bMD\b')
 MD_SPELLED_OUT = 'Master Data (MD)'
 OLD_SHEETS = ('Specific items', 'Flow issues')        # merged into the Action_list
-DELETED_SHEET = 'Deleted'
-FACTS_SHEET = 'Facts'
-SHEET_ORDER = ('Verdict', 'Activities overview', ACTION_SHEET, 'Structure', 'Naming_check',
-               'Emissions', 'Properties_check', FACTS_SHEET, REVIEW_SHEET, 'Checklist status',
-               CHANGES_SHEET, DELETED_SHEET, CORRECTIONS_SHEET, 'All findings')
+# The review a reader gets: the verdict with the message to the provider, the
+# Action_list -- every open point and decision, answered in it -- and Changes
+# Applied, everything done to the datasets (what was deleted included).  The
+# rest of what the skills' format draws (Structure, Naming_check, Emissions,
+# Properties_check, Facts, the checklist sheets, All findings) repeats the
+# datasets or the Action_list and is not written.  Corrections is gone with
+# it: a correction is refused in the review window, and the register keeps it.
+SHEET_ORDER = ('Verdict', ACTION_SHEET, CHANGES_SHEET)
+# Kept but hidden: the bookkeeping the pipeline reads back.  The overview
+# gives each dataset's name in the review (append_changes).
+HIDDEN_SHEETS = ('Activities overview', DECISIONS_SHEET, ANSWERS_DATA, LOG_SHEET, REGISTER_SHEET,
+                 '_written', '_your_edits')      # your_edits.WRITTEN_SHEET, YOURS_SHEET
 HEADER_FONT = Font(bold=True, color='FFFFFF')
 HEADER_FILL = '305496'
-CORRECTED_FILL = 'CFE2F3'
-OK_FILL = 'D9EAD3'
-
-PRODUCT_GROUPS = {'ReferenceProduct': 'REF', 'ByProduct': 'BYPROD'}
-INPUT_GROUPS = {'FromTechnosphere': 'INPUT', 'ToTechnosphere': 'OUTPUT'}
-ELEMENTARY_GROUPS = {'FromEnvironment': 'RESOURCE', 'ToEnvironment': 'EMISSION'}
-PRICE = 'price'
 
 
 def area_of(finding) -> str:
     """The skill's Area of a finding: Naming, Emissions, Properties,
     Allocation, Structure, Exchanges or Metadata."""
     column, kind = str(finding.column), str(finding.kind).lower()
+    route = _model().decision_route(column)
+    if route:
+        return {'amounts': 'Exchanges', 'properties': 'Properties', 'meta': 'Metadata',
+                'rename': 'Naming'}.get(route[0], 'Decision')
+    cell = _model().comment_checks.parse_address(column)
+    if cell:
+        return {'exchanges': 'Exchanges', 'properties': 'Properties'}.get(cell[0], 'Metadata')
+    if kind == _model().comment_checks.KIND_NO_COMMENT:
+        return 'Exchanges'
     if column.startswith('exchange placement:') or any(
             word in kind for word in ('compartment', 'emission', 'elementary')):
         return 'Emissions'
@@ -709,15 +1008,6 @@ def area_of(finding) -> str:
     return 'Metadata'
 
 
-def flow_of(column) -> str | None:
-    """The flow a finding is about, from its column ('exchange:Ammonia',
-    'exchange placement:Ammonia :: air / ...'), or None."""
-    prefix, colon, rest = str(column).partition(':')
-    if not colon or not prefix.startswith('exchange') or prefix == 'exchanges':
-        return None
-    return rest.split(' :: ')[0].strip()
-
-
 def _style_header(ws) -> None:
     for cell in ws[1]:
         if cell.value not in (None, ''):
@@ -726,162 +1016,31 @@ def _style_header(ws) -> None:
             cell.alignment = WRAP
 
 
-def _status_text(open_, fixed) -> tuple:
-    """(text, fill) of an item from its open and corrected findings."""
-    if open_:
-        worst = min((s for s, _ in open_), key=lambda s: SEV_ORDER[s])
-        return ('; '.join(dict.fromkeys(f'{s}: {k}' for s, k in open_)), SEV_FILL[worst])
-    if fixed:
-        return ('corrected: ' + '; '.join(dict.fromkeys(fixed)), CORRECTED_FILL)
-    return 'OK', OK_FILL
-
-
 def _read_dataset(project: str, dataset: str) -> dict:
     path = os.path.join(_model().meta_output_dir(project, create=False), dataset)
-    try:
-        return pd.read_excel(path, sheet_name=['exchanges', 'properties'], dtype=object)
-    except Exception:
-        return {}
+
+    def read():
+        try:
+            return pd.read_excel(path, sheet_name=['exchanges', 'properties'], dtype=object)
+        except Exception:
+            return {}
+    sheets = _cached_read(path, 'dataset', read)
+    return {} if sheets is None else {name: frame.copy() for name, frame in sheets.items()}
 
 
-def _number(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return None if pd.isna(number) else number
-
-
-def _write_structure_sheets(wb, project: str, datasets: list, labels: dict,
-                            findings: list) -> None:
-    """Structure, Naming_check, Emissions and Properties_check: what each
-    activity is made of, with every item's status from the findings."""
-    mandatory = tuple(MANDATORY_PROPERTIES)
-    status = collections.defaultdict(lambda: ([], []))      # (dataset, item) -> open, fixed
-    for f in findings:
-        flow = flow_of(f.column)
-        item = flow.lower() if flow else ('activityName' if f.column == 'activityName' else None)
-        if item is None:
-            continue
-        open_, fixed = status[(f.dataset, item, area_of(f))]
-        if severity_of(f):
-            open_.append((severity_of(f), f.kind))
-        elif f.fixed:
-            fixed.append(f.kind)
-
-    def state(dataset, item, areas):
-        # Each sheet shows its own area: a missing property is not a naming
-        # problem, and is in Properties_check.
-        open_, fixed = [], []
-        for area in areas:
-            more_open, more_fixed = status.get((dataset, item, area), ([], []))
-            open_ += more_open
-            fixed += more_fixed
-        return _status_text(open_, fixed)
-
-    structure, naming, emissions, props = [], [], [], []
-    for dataset in datasets:
-        sheets = _read_dataset(project, dataset)
-        exchanges = sheets.get('exchanges', pd.DataFrame())
-        properties = sheets.get('properties', pd.DataFrame())
-        if exchanges.empty or 'group' not in exchanges.columns:
-            continue
-        label = labels.get(dataset, dataset)
-        exchanges = exchanges[exchanges['name'].notna()]
-        valued = collections.defaultdict(dict)                # product -> {property: amount}
-        if not properties.empty and 'propertyName' in properties.columns:
-            for _, p in properties.iterrows():
-                if not any(_blank_cell(p.get(c)) for c in ('name', 'propertyName', 'amount')):
-                    valued[(str(p.get('activityName')), str(p['name']).strip())][
-                        str(p['propertyName']).strip()] = p.get('amount')
-        activities = list(dict.fromkeys(exchanges['activityName'].dropna().astype(str))) or [label]
-        for activity in activities:
-            rows = exchanges[exchanges['activityName'].astype(str) == activity] \
-                if 'activityName' in exchanges.columns else exchanges
-            geography = next(iter(rows['geography'].dropna().astype(str)), '') \
-                if 'geography' in rows.columns else ''
-            text, colour = state(dataset, 'activityName', ('Naming', 'Metadata'))
-            naming.append(([label, activity, 'ACTIVITY', activity, '', text], colour))
-            for _, e in rows.iterrows():
-                group, name = str(e.get('group', '')).strip(), str(e['name']).strip()
-                unit, amount = e.get('unitName', ''), e.get('amount')
-                text, colour = state(dataset, name.lower(), ('Naming',))
-                if group in PRODUCT_GROUPS or group in INPUT_GROUPS:
-                    role = PRODUCT_GROUPS.get(group) or INPUT_GROUPS[group]
-                    have = valued.get((activity, name), {})
-                    price = mand = ''
-                    if role in ('REF', 'BYPROD'):
-                        price = 'YES' if PRICE in have else 'NO'
-                        mand = 'all 6' if all(m in have for m in mandatory) else 'MISSING'
-                    structure.append([label, activity, geography, role, name, amount, unit,
-                                      price, mand])
-                    naming.append(([label, activity, role, name, unit, text], colour))
-                    if role in ('REF', 'BYPROD'):
-                        missing = [m for m in mandatory + (PRICE,) if m not in have]
-                        wet, dry, water = (_number(have.get(k)) for k in
-                                           ('wet mass', 'dry mass', 'water in wet mass'))
-                        content = _number(have.get('water content'))
-                        checks = []
-                        if None not in (wet, dry, water) and abs(wet - dry - water) > 0.01 * max(abs(wet), 1e-12):
-                            checks.append('wet mass ≠ dry mass + water in wet mass')
-                        if None not in (dry, water, content) and dry and \
-                                abs(content - water / dry) > 0.01 * max(abs(content), 1e-12):
-                            checks.append('water content ≠ water in wet mass / dry mass')
-                        verdict = ('; '.join((['MISSING: ' + ', '.join(missing)] if missing else [])
-                                             + checks) or 'all 7, equations hold')
-                        props.append(([label, activity, role, name]
-                                      + [have.get(m, '') for m in mandatory + (PRICE,)] + [verdict],
-                                      OK_FILL if verdict.startswith('all 7') else SEV_FILL['Critical']))
-                elif group in ELEMENTARY_GROUPS:
-                    text, colour = state(dataset, name.lower(),
-                                         ('Emissions', 'Naming', 'Exchanges', 'Metadata'))
-                    emissions.append(([label, activity, ELEMENTARY_GROUPS[group], name, amount, unit,
-                                       e.get('compartment', ''), e.get('subcompartment', ''), text],
-                                      colour))
-
-    def write(title, header, rows, widths, status_col=None):
-        ws = _sheet(wb, title, header, [r for r, _ in rows] if status_col else rows, widths)
-        if status_col:
-            for r, (_, colour) in enumerate(rows, 2):
-                ws.cell(r, status_col).fill = fill(colour)
-        return ws
-
-    ws = write('Structure', ['Dataset', 'Activity', 'Geography', 'Role', 'Name', 'Amount', 'Unit',
-                             'Price', '6 mandatory'],
-               structure, [30, 40, 10, 9, 45, 14, 9, 7, 11])
-    for r in range(2, ws.max_row + 1):
-        for col, bad in ((8, 'NO'), (9, 'MISSING')):
-            value = ws.cell(r, col).value
-            if value:
-                ws.cell(r, col).fill = fill(SEV_FILL['Critical'] if value == bad else OK_FILL)
-    write('Naming_check', ['Dataset', 'Activity', 'Role', 'Name', 'Unit', 'Status'],
-          naming, [30, 40, 10, 45, 9, 60], status_col=6)
-    write('Emissions', ['Dataset', 'Activity', 'Role', 'Flow', 'Amount', 'Unit', 'Compartment',
-                        'Subcompartment', 'Status'],
-          emissions, [30, 40, 10, 36, 14, 9, 16, 30, 60], status_col=9)
-    write('Properties_check', ['Dataset', 'Activity', 'Role', 'Product', *mandatory, PRICE, 'Status'],
-          props, [30, 40, 9, 40] + [11] * (len(mandatory) + 1) + [50],
-          status_col=len(mandatory) + 6)
-
-
-def _write_deleted_sheet(wb, project: str, labels: dict) -> int:
-    """Deleted: every row, cell, column or sheet any step removed from the
-    project's datasets -- the meta model and the three calculators -- in
-    full, from the project's deletion log.  Returns how many."""
+def _fold_deleted(wb, project: str, labels: dict) -> int:
+    """What any step removed from the datasets, as Changes Applied rows: the
+    content in Old value, "(deleted)" as New value, why in Reason (which step
+    removed it is the pipeline's to know: the deletion log keeps it).
+    Returns how many."""
     from config_new_datasets import read_deletions
     entries = read_deletions(_model().meta_output_dir(project, create=False))
-    rows = [[labels.get(e.get('dataset'), os.path.splitext(str(e.get('dataset', '')))[0]),
-             e.get('step', ''), e.get('sheet', ''), e.get('deleted', ''), e.get('reason', ''),
-             e.get('first_deleted', ''), e.get('last_deleted', '')]
-            for e in entries]
-    _sheet(wb, DELETED_SHEET, ['Dataset', 'Step', 'Sheet', 'What was deleted', 'Why',
-                               'First deleted', 'Last deleted'],
-           rows, [34, 16, 12, 90, 44, 19, 19])
-    return len(rows)
-
-
-def _blank_cell(value) -> bool:
-    return value is None or (isinstance(value, float) and pd.isna(value)) or not str(value).strip()
+    ws = wb[CHANGES_SHEET]
+    for e in entries:
+        ws.append([labels.get(e.get('dataset'), os.path.splitext(str(e.get('dataset', '')))[0]),
+                   f"{e.get('sheet', '')} (deleted)", str(e.get('deleted', '')), '(deleted)', '',
+                   str(e.get('reason', ''))])
+    return len(entries)
 
 
 def write_review(project: str, findings: list, corrections: list = (),
@@ -903,12 +1062,15 @@ def write_review(project: str, findings: list, corrections: list = (),
     model = _model()
     findings = [f for f in findings if f.severity != model.MINOR]
     typed, applies = _typed_before(project)
+    per_dataset = key_answers(project)        # read before the workbook is rewritten
     history = _history(project)
+    decision_rows = settle_decisions(decisions(project), applied, answers)
     new_changes = _only_new(history, _change_rows(committed, applied, answers))
     register = _update_register(_register(project), committed, applied, answers,
                                 corrections, applies)
     if new_changes:
         history = pd.concat([history, pd.DataFrame(new_changes)], ignore_index=True)
+    listed = _reported_history(history)        # what the review reports of it
 
     datasets = sorted({f.dataset for f in findings if f.dataset}
                       | {c['dataset'] for c in corrections if c.get('dataset')})
@@ -994,7 +1156,7 @@ def write_review(project: str, findings: list, corrections: list = (),
     checklist = _checklist_rows()
     results = []
     for dataset in datasets:
-        log = history[history['dataset'].astype(str) == dataset] if not history.empty else history
+        log = listed[listed['dataset'].astype(str) == dataset] if not listed.empty else listed
         results.append({
             # The verdict reads "<label> = <dataset_name>": the dataset's name,
             # then the file it is in.
@@ -1012,10 +1174,10 @@ def write_review(project: str, findings: list, corrections: list = (),
     # 'full': the datasets by name (dataset_label), not D1..Dn.
     data = skill.build(results, CHECKLIST_FILE, 'full')
     path = review_path(project)
-    skill.write_workbook(data, path)
+    skill.write_workbook(data, _writing_path(path))   # built aside, swapped in when whole
 
     # ── The additions: answer columns, Corrections, All findings, the log ──
-    wb = load_workbook(path)
+    wb = load_workbook(_writing_path(path))
     # The overview's "Source file" is the workbook itself (the skill puts the
     # label there, which is now the dataset's name).
     ws = wb['Activities overview']
@@ -1038,19 +1200,10 @@ def write_review(project: str, findings: list, corrections: list = (),
         topic = area.split(' / ')[-1].strip() if area else ''
         return f'{topic}: {check}' if topic and check else check or f'{tag} row {number}'
 
-    for name in ('Action_list', 'Checklist status'):
-        ws = wb[name]
-        header = [c.value for c in ws[1]]
-        col = header.index('Checklist ref') + 1
-        ws.cell(1, col, 'Checklist')
-        for r in range(2, ws.max_row + 1):
-            ref = str(ws.cell(r, col).value or '')
-            if ref:
-                ws.cell(r, col, 'agri related checks' if ref.startswith('agri') else 'Checks')
-    # The skill's per-checklist-item list is the Review_vs_decisions sheet;
-    # the Action_list is the livestock skill's, one row per distinct error.
-    wb[ACTION_SHEET].title = REVIEW_SHEET
-    for name in OLD_SHEETS:
+    # The skill's per-checklist-item list and its checklist matrix repeat the
+    # Action_list item by item: the Action_list is the livestock skill's, one
+    # row per distinct error, and the only one written (SHEET_ORDER).
+    for name in (ACTION_SHEET, 'Checklist status') + OLD_SHEETS:
         if name in wb.sheetnames:
             del wb[name]
     ws = wb['Verdict']
@@ -1058,7 +1211,7 @@ def write_review(project: str, findings: list, corrections: list = (),
         line = ws.cell(r, 1).value
         if isinstance(line, str):
             line = re.sub(r'\b(?:Checks|agri) row \d+(?::| —) ', '', line)
-            line = line.replace(ACTION_SHEET, REVIEW_SHEET).replace('Specific items', ACTION_SHEET)
+            line = line.replace('Specific items', ACTION_SHEET)
             ws.cell(r, 1, line)
 
     header = ['#', 'Severity', 'Area', 'Issue', 'Item', 'Detail', 'Datasets', 'n',
@@ -1075,26 +1228,10 @@ def write_review(project: str, findings: list, corrections: list = (),
     for name in ('current_value', 'keys'):
         ws.column_dimensions[get_column_letter(header.index(name) + 1)].hidden = True
 
-    _write_structure_sheets(wb, project, datasets, labels, findings)
-    deleted_count = _write_deleted_sheet(wb, project, labels)
-    # The facts the comments were built from, and where each came from.
-    import meta_facts
-    _sheet(wb, FACTS_SHEET, ['Dataset', 'Activity', 'Fact', 'Value', 'Where it comes from'],
-           [r for r in meta_facts.facts_rows(labels) if r[0] in set(labels.values())],
-           [30, 45, 24, 60, 40])
-
-    _write_corrections_sheet(wb, register, labels)
+    # What was deleted is a change like any other: in Changes Applied.
+    deleted_count = _fold_deleted(wb, project, labels)
     _write_register_sheet(wb, register)
-
-    _sheet(wb, 'All findings',
-           ['label', 'dataset', 'activityName', 'field', 'checklist_row', 'issue',
-            'severity', 'model_severity', 'fixed', 'found', 'expected', 'note'],
-           [[labels.get(f.dataset, ''), f.dataset, f.activity, f.column, f.checklist_row,
-             f.kind, severity_of(f) or ('Corrected' if f.fixed else f.severity.title()),
-             f.severity, 'yes' if f.fixed else '', str(f.found)[:500],
-             str(f.expected)[:500], str(f.note)[:1000]]
-            for f in sorted(findings, key=lambda f: (labels.get(f.dataset, ''), f.column))],
-           [7, 45, 40, 28, 16, 34, 10, 14, 6, 40, 40, 60])
+    _write_decisions_sheet(wb, decision_rows)
 
     ws = _sheet(wb, LOG_SHEET, list(LOG_COLUMNS),
                 history.reindex(columns=list(LOG_COLUMNS)).fillna('').astype(str).values.tolist(),
@@ -1106,17 +1243,16 @@ def write_review(project: str, findings: list, corrections: list = (),
     ws.append([''])
     ws.append(['How to answer: type in the yellow `your_fix` column of the Action_list (one '
                'answer covers every dataset on the row; a number picks from `choices`; "yes" '
-               'takes the proposed fix), or set `apply` to no in Corrections. Then run the '
-               'pipeline -- or the meta model -- again and the answers are applied. Corrections '
-               'lists every correction ever made to these datasets, however many runs; a `no` '
-               'there holds on every later run, until you set it back to yes. Structure, '
-               'Naming_check, Emissions and Properties_check map each activity, with the '
-               'status of every item; Review_vs_decisions is the internal checklist.'])
+               'takes the proposed fix). Decisions are rows of the Action_list too: pick a '
+               f'choice, or type "{model.DECISION_TO_PROVIDER}" to put the point in the message '
+               'to the provider. Then re-check (or run the pipeline) and the answers are '
+               'applied; each one is logged in Changes Applied, which lists everything done to '
+               'these datasets. A correction of the model is refused in the review window.'])
     ws.cell(ws.max_row, 1).font = BOLD
     ws.cell(ws.max_row, 1).alignment = WRAP
     ws.append([f'Deleted: {deleted_count} item(s) were removed from these datasets by the model '
-               f'or the calculators -- every one is listed, with its content, in the Deleted '
-               f'sheet.' if deleted_count else 'Deleted: nothing was removed from these datasets.'])
+               f'or the calculators -- every one is listed, with its content, in Changes '
+               f'Applied.' if deleted_count else 'Deleted: nothing was removed from these datasets.'])
     ws.cell(ws.max_row, 1).font = BOLD
     ws.cell(ws.max_row, 1).alignment = WRAP
 
@@ -1127,7 +1263,7 @@ def write_review(project: str, findings: list, corrections: list = (),
         project,
         [{'issue': a['issue'], 'severity': a['severity'], 'datasets': a['names'],
           'finding': a['finding']} for a in actions],
-        history, labels,
+        listed, labels,
         {d: provider_message.own_products(_read_dataset(project, d)) for d in datasets})
     # One cell, so it is copied in one go.
     ws = wb['Verdict']
@@ -1143,6 +1279,32 @@ def write_review(project: str, findings: list, corrections: list = (),
     ws.row_dimensions[2].height = min(409, 15 * shown)
     ws.cell(3, 1, '─' * 60)
 
+    # The per-dataset answers still to apply -- with the answers that set a
+    # dataset's own values (amounts, properties, a unit, a yield), kept to be
+    # applied again on every run: a full run starts the dataset afresh from its
+    # input (model.answer_lasts).  apply = no in Corrections stops one: it is
+    # then not applied, and so not kept.
+    open_keys = {model.finding_key(f) for f in findings if severity_of(f)}
+    lasting = {k: str(v) for k, v in (answers or {}).items()
+               if k in (applied or {}) and model.answer_lasts(k)}
+    # The answers kept before stay kept -- the dataset reading as answered
+    # does not make one less of an answer -- unless set to apply = no.
+    rejected = rejected_keys(project)
+    kept = {k: v for k, v in per_dataset.items() if model.answer_lasts(k) and k not in rejected}
+    # An answer that would undo an edit of yours in the workbook is retired
+    # (your_edits.py): your edit wins.
+    retired = model.your_edits.retired(project)
+    _write_answers_sheet(wb, {k: v for k, v in
+                              {**{k: v for k, v in per_dataset.items() if k in open_keys},
+                               **kept, **lasting}.items() if k not in retired})
+    model.your_edits.flush(wb, project)
+
+    # Only the review a reader gets (SHEET_ORDER), with its bookkeeping hidden.
+    for ws in list(wb.worksheets):
+        if ws.title in HIDDEN_SHEETS:
+            ws.sheet_state = 'hidden'
+        elif ws.title not in SHEET_ORDER:
+            del wb[ws.title]
     # The skill's look: its sheet order, white-on-blue headers.
     for index, name in enumerate(n for n in SHEET_ORDER if n in wb.sheetnames):
         wb.move_sheet(name, offset=index - wb.sheetnames.index(name))
@@ -1150,12 +1312,15 @@ def write_review(project: str, findings: list, corrections: list = (),
         if ws.sheet_state == 'visible' and ws.title != 'Verdict':
             _style_header(ws)
     # The checklist's abbreviation, spelled out wherever its text is shown.
-    for name in (ACTION_SHEET, REVIEW_SHEET, 'Checklist status'):
+    for name in (ACTION_SHEET,):
         if name in wb.sheetnames:
             for row in wb[name].iter_rows():
                 for cell in row:
                     if isinstance(cell.value, str) and _MD_RE.search(cell.value):
                         cell.value = _MD_RE.sub(MD_SPELLED_OUT, cell.value)
     wb.active = 0
-    wb.save(path)
+    _save_atomically(wb, path)
+    # The same review as a page, beside the workbook: <project> review.html.
+    import review_html
+    review_html.refresh(project, path)
     return path

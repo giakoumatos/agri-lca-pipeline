@@ -318,6 +318,15 @@ def generate_sampling_procedure(
     return " ".join(sentences)
 
 
+PROVIDER_REPORTED = 'reported by the data provider'
+
+
+def _reported(source):
+    """'reported in "<source>"' -- or, for figures the dataset gives without
+    citing a source, that they are the data provider's own."""
+    return f'reported in "{source}"' if source else PROVIDER_REPORTED
+
+
 def generate_allocation_comment(
     crop_name, by_product, ref_factor, by_factor, yield_source,
     ref_price_per_t, by_product_price_per_t, price_years, price_source,
@@ -327,9 +336,9 @@ def generate_allocation_comment(
     text = (
         f"For the allocation of {crop_name}, a factor of {ref_factor} is used (while for {by_product} "
         f"the factor is {by_factor}) derived from an economic-physical allocation. {crop_cap} and "
-        f"{by_product} yields are reported in \"{yield_source}\". The average price of {crop_name} "
+        f"{by_product} yields are {_reported(yield_source)}. The average price of {crop_name} "
         f"({ref_price_per_t} €/t) and {by_product} ({by_product_price_per_t} €/t) over the reference "
-        f"period ({price_years}) is reported in \"{price_source}\"."
+        f"period ({price_years}) is {_reported(price_source)}."
     )
     if additional_citations:
         text += " " + " ".join(additional_citations)
@@ -365,8 +374,8 @@ def generate_allocation_comment_multi(crop_name, ref_factor, ref_price_per_t,
     text = (
         f"For the allocation of {crop_name}, a factor of {ref_factor} is used (while {factors}) "
         f"derived from an economic-physical allocation. {crop_cap} and {names} yields are "
-        f"reported in \"{yield_source}\". The average price of {crop_name} ({ref_price_per_t}) "
-        f"and {prices} over the reference period ({price_years}) is reported in \"{price_source}\"."
+        f"{_reported(yield_source)}. The average price of {crop_name} ({ref_price_per_t}) "
+        f"and {prices} over the reference period ({price_years}) is {_reported(price_source)}."
     )
     if additional_citations:
         text += " " + " ".join(additional_citations)

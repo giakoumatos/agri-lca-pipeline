@@ -38,9 +38,11 @@ import glob
 import hashlib
 import io
 import os
+import re
 import shutil
 import sys
 import tempfile
+import zipfile
 
 import pandas as pd
 
@@ -57,11 +59,6 @@ from config_new_datasets import (BASE_DIR, complete_sheet_schema,  # noqa: E402
                                  describe_row, record_deletions)
 
 SPLIT_DIRNAME = 'crop_datasets_new'
-# Earlier versions kept a copy of each part as built beside it.  No copy is
-# kept now -- a fingerprint inside the part does that job -- and these folders
-# are removed by the next rebuild; until then a part without a fingerprint is
-# compared with its copy there.
-_OLD_COPY_DIRNAMES = ('as_built', '.as_built')
 UNAPPLIED_DIRNAME = 'unapplied_edits'
 # The custom document property holding the fingerprint of a part as built.
 STAMP = 'pipeline split fingerprint'
@@ -81,15 +78,6 @@ def _parts(project: str) -> list:
                   if not os.path.basename(p).startswith('~$'))
 
 
-def _old_copy(part: str) -> str | None:
-    """The copy an earlier version kept of a part as built, if it is there."""
-    for dirname in _OLD_COPY_DIRNAMES:
-        path = os.path.join(os.path.dirname(part), dirname, os.path.basename(part))
-        if os.path.isfile(path):
-            return path
-    return None
-
-
 # ── The fingerprint of a part as built ──────────────────────────────────────
 # What a rebuild wrote, as one hash of the editable sheets' cells, kept in the
 # part's own document properties (File > Info > Properties > Advanced >
@@ -98,47 +86,109 @@ def _old_copy(part: str) -> str | None:
 # it shows the datasets have not changed since, so the differences from it are
 # the edits and nothing else.
 
-def _fingerprint(path: str) -> str:
-    book = pd.read_excel(path, sheet_name=None)
+def fingerprint_frames(book: dict) -> str:
+    """The fingerprint of a part's editable sheets ({sheet: frame}): the same
+    for the frames as written and for the part read back from disk."""
     digest = hashlib.sha1()
     for sheet in EDITABLE_SHEETS:
         frame = book.get(sheet)
         if frame is None:
             continue
-        columns = list(frame.columns)
-        digest.update(repr((sheet, columns)).encode('utf-8'))
-        for _, row in frame.iterrows():
-            digest.update(repr(_key(row, columns)).encode('utf-8'))
+        digest.update(repr((sheet, list(frame.columns))).encode('utf-8'))
+        for values in frame.itertuples(index=False, name=None):
+            digest.update(repr(tuple(_cell(v) for v in values)).encode('utf-8'))
     return digest.hexdigest()
 
 
+def _fingerprint(path: str) -> str:
+    return fingerprint_frames(pd.read_excel(path, sheet_name=None))
+
+
+def stamp_for(sheets: dict) -> tuple:
+    """(property, value) the split writer stamps a part with as it writes it."""
+    return STAMP, fingerprint_frames(sheets) + ';'
+
+
+# The stamp is "<content fingerprint>;<zip fingerprint>": the content one says
+# what the cells were as built, the zip one -- the checksums the part's own
+# archive keeps of its sheets -- tells an untouched part at once, without
+# reading a cell.  Saving the part in Excel rewrites its sheets, so only a part
+# that was saved has its cells compared.
+_CUSTOM = 'docProps/custom.xml'
+_STAMP_RE = re.compile(r'(<property\b[^>]*\bname="' + re.escape(STAMP)
+                       + r'"[^>]*>\s*<vt:lpwstr\b[^>]*>)(.*?)(</vt:lpwstr>)', re.S)
+
+
+def _zip_fingerprint(path: str) -> str:
+    with zipfile.ZipFile(path) as archive:
+        sheets = sorted((i.filename, i.CRC, i.file_size) for i in archive.infolist()
+                        if i.filename.startswith('xl/worksheets/')
+                        or i.filename == 'xl/sharedStrings.xml')
+    return hashlib.sha1(repr(sheets).encode('utf-8')).hexdigest()
+
+
 def _stamp_of(part: str) -> str | None:
-    import openpyxl
     try:
-        props = openpyxl.load_workbook(part).custom_doc_props
-    except Exception:
+        with zipfile.ZipFile(part) as archive:
+            match = _STAMP_RE.search(archive.read(_CUSTOM).decode('utf-8'))
+    except (KeyError, OSError, zipfile.BadZipFile):
         return None
-    return next((p.value for p in props if p.name == STAMP), None)
+    return match.group(2) if match else None
 
 
-def _stamp(part: str, value: str) -> None:
+def _content_of(path: str) -> str:
+    return (_stamp_of(path) or '').partition(';')[0]
+
+
+def _replace_stamp(part: str, value: str) -> bool:
+    """Put `value` in the part's existing stamp, copying the archive with that
+    one entry replaced (the workbook is not opened).  False when it has none."""
+    temp = part + '.stamping'
+    try:
+        with zipfile.ZipFile(part) as source:
+            xml = source.read(_CUSTOM).decode('utf-8') if _CUSTOM in source.namelist() else ''
+            if not _STAMP_RE.search(xml):
+                return False
+            xml = _STAMP_RE.sub(lambda m: m.group(1) + value + m.group(3), xml, count=1)
+            with zipfile.ZipFile(temp, 'w') as target:
+                for info in source.infolist():
+                    data = xml.encode('utf-8') if info.filename == _CUSTOM else source.read(info)
+                    target.writestr(info, data)
+        os.replace(temp, part)
+        return True
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+
+
+def _stamp(part: str, content: str) -> None:
+    """Stamp the part with its content fingerprint and, beside it, its zip
+    fingerprint (the checksums of its sheets, which the stamp itself is not
+    one of)."""
+    if _replace_stamp(part, f'{content};{_zip_fingerprint(part)}'):
+        return
+    # No stamp yet (a part written before there were stamps): added once
+    # through openpyxl, then the zip fingerprint put beside it.
     import openpyxl
     from openpyxl.packaging.custom import StringProperty
     book = openpyxl.load_workbook(part)
-    props = book.custom_doc_props
-    if STAMP in props.names:
-        del props[STAMP]
-    props.append(StringProperty(name=STAMP, value=value))
+    if STAMP in book.custom_doc_props.names:
+        del book.custom_doc_props[STAMP]
+    book.custom_doc_props.append(StringProperty(name=STAMP, value=content + ';'))
     book.save(part)
+    _replace_stamp(part, f'{content};{_zip_fingerprint(part)}')
 
 
 def _edited(part: str) -> bool:
-    """Has the part been changed since it was built?"""
+    """Has the part been changed since it was built?  A part with no
+    fingerprint (built before there was one) cannot tell, and is rebuilt."""
     stamp = _stamp_of(part)
-    if stamp is not None:
-        return _fingerprint(part) != stamp
-    old = _old_copy(part)
-    return bool(old and edits_in(part, old))
+    if stamp is None:
+        return False
+    content, _, archived = stamp.partition(';')
+    if archived and archived == _zip_fingerprint(part):
+        return False                              # not even saved since
+    return _fingerprint(part) != content
 
 
 @contextlib.contextmanager
@@ -148,7 +198,7 @@ def _reference(project: str):
     import meta_model_new as model
     with tempfile.TemporaryDirectory() as folder:
         with contextlib.redirect_stdout(io.StringIO()):     # not a rebuild to report
-            _parts_built, failed = model.rebuild_splits(project, into=folder)
+            _parts_built, failed = model.rebuild_splits(project, into=folder, stamp=stamp_for)
         yield {} if failed else {os.path.basename(p): p
                                  for p in glob.glob(os.path.join(folder, '*.xlsx'))}
 
@@ -216,14 +266,12 @@ def rebuild(project: str) -> int:
         except OSError as exc:
             print(f'  {os.path.basename(old)} could not be replaced ({exc}) -- close it in Excel')
             return 0
-    parts, failed = model.rebuild_splits(project)
+    parts, failed = model.rebuild_splits(project, stamp=stamp_for)
     if failed:
         print(f'  split Excels of {project!r} not rebuilt: {failed[0]}')
         return 0
-    for part in _parts(project):
-        _stamp(part, _fingerprint(part))
-    for dirname in _OLD_COPY_DIRNAMES:
-        shutil.rmtree(os.path.join(split_dir(project), dirname), ignore_errors=True)
+    for part in _parts(project):          # the writer stamped what it wrote
+        _stamp(part, _content_of(part) or _fingerprint(part))
     print(f'  split Excels of {project!r}: {parts} part file(s) rebuilt from the datasets')
     return parts
 
@@ -319,9 +367,8 @@ def apply(project: str) -> dict:
     with _reference(project) as reference:
         for part in parts:
             name = os.path.basename(part)
-            stamp = _stamp_of(part)
-            built = _old_copy(part) if stamp is None else reference.get(name)
-            if stamp is not None and (built is None or _fingerprint(built) != stamp):
+            built = reference.get(name)
+            if built is None or _content_of(built) != _content_of(part):
                 # The datasets changed after the part was built (corrected by
                 # hand, say): the part's own edits cannot be told from those
                 # changes, and applying the difference would undo them.
@@ -420,7 +467,8 @@ def _log_in_review(project: str, changes: dict) -> None:
         import review_workbook
         review_workbook.append_changes(project, applied={
             f'{project}||{dataset}|split Excel|{KIND}': ('; '.join(lines), dataset)
-            for dataset, lines in changes.items()})
+            for dataset, lines in changes.items()},
+            refresh_page=False)           # the re-check writes the review and its page next
     except Exception as exc:
         print(f'  (the review workbook was not updated: {exc})')
 

@@ -25,6 +25,16 @@ running the skills by hand afterwards:
     product names the ecoinvent markets link to               livestock methodology
   The amount agrees with the figure its comment states
     (passes, trees, litres per hectare, ...)                  69 (Checks) / 8 (agri)
+  Every input has the outputs it implies: irrigation its
+    water, fertiliser its emissions, a transformation its
+    counterpart, ... (input_outputs.py)                       15, 22 (Checks) / 19, 21 (agri)
+
+Where an error is found and the right value follows -- from the dataset's own
+figures, Master Data, the Data Quality Guideline, a fixed rule -- the finding
+states that value (its `expected`), and offers it as the proposed fix where
+`yes` can write it: the amount the comment gives, the property the equations
+leave, the amount in Master Data's unit, the variance of DQG Table 10.3.
+Where the dataset leaves two readings open, both are offered as choices.
 
 What the pipeline makes certain is not re-checked: the DQG pedigree formula
 (Checks 76-78) is applied by spold_converter_new itself, from the scores
@@ -37,6 +47,7 @@ Checklist status shows these rows per dataset.
 """
 
 import json
+import math
 import re
 
 import collections
@@ -58,14 +69,39 @@ ROW_LIVESTOCK = ''          # the livestock methodology has no checklist row
 # is already covered by ROW_EXCHANGES.
 ROW_COMMENT_AMOUNTS = '69 (Checks) / 8 (agri)'
 
-# The rows above, for the review workbook's Checklist status.
+# The rows above, for the review workbook's Checklist status; the input-output
+# rules' are added where input_outputs is imported (it imports this module).
 CHECKED_ROWS = (ROW_UNCERTAINTY, ROW_MANDATORY, ROW_PRICE, ROW_EQUATIONS, ROW_UNIT,
                 ROW_PROPERTY_VALUES, ROW_EXCHANGES, ROW_FORMULA, ROW_AIR, ROW_ORPHAN)
+
+# Unit conversions an amount can take when its unit is not Master Data's:
+# (from, to) -> factor.  Only exact ones; anything else is the wrong flow.
+UNIT_FACTORS = {
+    ('MJ', 'kWh'): 1 / 3.6, ('kWh', 'MJ'): 3.6, ('GJ', 'MJ'): 1000.0, ('MJ', 'GJ'): 0.001,
+    ('kWh', 'MWh'): 0.001, ('MWh', 'kWh'): 1000.0,
+    ('t', 'kg'): 1000.0, ('kg', 't'): 0.001, ('g', 'kg'): 0.001, ('kg', 'g'): 1000.0,
+    ('mg', 'kg'): 1e-6, ('kg', 'mg'): 1e6,
+    ('l', 'm3'): 0.001, ('m3', 'l'): 1000.0,
+    ('ha', 'm2'): 10000.0, ('m2', 'ha'): 1e-4,
+    ('ha*year', 'm2*year'): 10000.0, ('m2*year', 'ha*year'): 1e-4,
+    ('ha_a', 'm2*year'): 10000.0, ('m2a', 'm2*year'): 1.0,
+    ('kg*km', 'metric ton*km'): 0.001, ('metric ton*km', 'kg*km'): 1000.0,
+    ('tkm', 'metric ton*km'): 1.0,
+}
+
+
+def unit_factor(old: str, new: str):
+    """The factor an amount in `old` takes in `new` ('Ha_a' as 'ha_a'), or None."""
+    lower = {(a.lower(), b.lower()): f for (a, b), f in UNIT_FACTORS.items()}
+    return lower.get((str(old).strip().lower(), str(new).strip().lower()))
 
 MANDATORY_PROPERTIES = ('wet mass', 'dry mass', 'water content', 'water in wet mass',
                         'carbon content, fossil', 'carbon content, non-fossil')
 PEDIGREE = ('reliability', 'completeness', 'temporalCorrelation',
             'geographicalCorrelation', 'furtherTechnologyCorrelation')
+# How many of an activity's exchanges must carry the same pedigree before it
+# is the dataset's own and given to the exchanges that have none.
+PEDIGREE_AGREEING = 3
 OWN_PRODUCTS = ('ReferenceProduct', 'ByProduct', 'Products')
 ELEMENTARY = ('ToEnvironment', 'FromEnvironment')
 
@@ -155,8 +191,10 @@ def fill_dqg_uncertainty(exchanges, dataset: str, project: str, applied: dict,
     Every exchange but the reference product and by-products gets an
     uncertainty type and a basic variance (DQG Table 10.3) where it has
     none, and -- where the dataset makes it possible -- the pedigree scores
-    the activity's other exchanges carry.  A value already there is never
-    changed; what is filled is listed, row by row, in the review.
+    the activity's other exchanges carry.  A valid value already there is
+    never changed; a lognormal variance of 0 or less is no variance at all
+    (the .spold cannot carry it) and is replaced like a missing one.  What
+    is filled is listed, row by row, in the review.
     """
     from config_new_datasets import describe_row
     for column in ('uncertainty type', 'variance') + PEDIGREE:
@@ -177,14 +215,19 @@ def fill_dqg_uncertainty(exchanges, dataset: str, project: str, applied: dict,
             kind = _text(row.get('uncertainty type')).lower()
             if kind and kind != BASIC_UNCERTAINTY_TYPE:
                 continue                      # another distribution: its own parameters
-            if kind and _number(row.get('variance')) is not None:
+            old = _number(row.get('variance'))
+            if kind and old is not None and old > 0:
                 continue
             variance, what = dqg_basic_variance(row, pesticides)
             if not kind:
                 exchanges.at[idx, 'uncertainty type'] = BASIC_UNCERTAINTY_TYPE
-            if _number(row.get('variance')) is None:
+            if old is None or old <= 0:
                 exchanges.at[idx, 'variance'] = variance
-            filled.append(f'{describe_row(row)}: {BASIC_UNCERTAINTY_TYPE}, variance {variance} ({what})')
+                filled.append(f'{describe_row(row)}: {BASIC_UNCERTAINTY_TYPE}, variance {variance} '
+                              f'({what})' + (f', replacing the invalid {old:g}' if old is not None
+                                             else ''))
+            else:
+                filled.append(f'{describe_row(row)}: {BASIC_UNCERTAINTY_TYPE}, its variance {old:g}')
     if filled:
         applied[key] = (f'{len(filled)} exchange(s): ' + '; '.join(filled), dataset)
         report('exchanges.variance', f'{len(filled)} exchange(s) without uncertainty',
@@ -216,6 +259,11 @@ def fill_dqg_uncertainty(exchanges, dataset: str, project: str, applied: dict,
         sets = source[list(PEDIGREE)].apply(
             lambda r: tuple(int(_number(r[p])) for p in PEDIGREE), axis=1)
         scores, count = collections.Counter(sets).most_common(1)[0]
+        # Agreement takes several exchanges: the one or two rows a model adds
+        # (OLCApest's emissions, Multinutrient's nutrients) carry its own
+        # default scores, not the dataset's.
+        if count < PEDIGREE_AGREEING:
+            continue
         for p, value in zip(PEDIGREE, scores):
             if not _text(row.get(p)):
                 exchanges.at[idx, p] = value
@@ -243,6 +291,71 @@ FORMULA_WORDS = frozenset({
     'abs', 'min', 'max', 'if', 'sqrt', 'ln', 'log', 'log10', 'exp', 'power', 'pow',
     'round', 'and', 'or', 'not', 'true', 'false', 'pi', 'e', 'sin', 'cos', 'tan',
     'sum', 'avg', 'mod', 'int', 'floor', 'ceil', 'ceiling', 'ref', 'yield'})
+
+# The usual names a product's property formulas give its mass properties
+# ('water content' = WWM / DM), and the kind of the correction defining them.
+PROPERTY_VARIABLE_NAMES = {'wm': 'wet mass', 'wwm': 'water in wet mass', 'dm': 'dry mass',
+                           'wc': 'water content'}
+PROPERTY_VARIABLES_KIND = 'property formula variables defined'
+_ARITHMETIC_RE = re.compile(r'^[\d.\s+\-*/()eE]+$')
+_FORMULA_TOLERANCE = 1e-3
+
+
+def _evaluate(formula: str, values: dict):
+    """A formula of numbers, + - * / and brackets, its names replaced by
+    `values` ({lower-case name: amount}); None for anything else."""
+    names = set(re.findall(r'[A-Za-z_][A-Za-z0-9_]*', formula))
+    if any(n.lower() not in values for n in names):
+        return None
+    text = re.sub(r'[A-Za-z_][A-Za-z0-9_]*', lambda m: f'({values[m.group(0).lower()]!r})', formula)
+    if not _ARITHMETIC_RE.match(text):
+        return None
+    try:
+        return float(eval(text, {'__builtins__': {}}, {}))      # digits and operators only
+    except (ArithmeticError, SyntaxError, TypeError, ValueError):
+        return None
+
+
+def _property_variables(sheets: dict, uses: dict) -> dict:
+    """{(activity, product, group): {name: the property row it is the
+    variable of}} for the undefined names that are the usual names of a
+    product's mass properties (PROPERTY_VARIABLE_NAMES), used only in the
+    formulas of that product's properties.  Only where the product has each
+    such property once, without a variable of its own, and every formula of
+    its properties then gives the amount it states."""
+    properties = sheets.get('properties')
+    if properties is None or properties.empty or 'propertyName' not in properties.columns:
+        return {}
+    own_variable = (lambda label: _text(properties.at[label, 'variableName'])) \
+        if 'variableName' in properties.columns else (lambda label: '')
+
+    def owner(row):
+        return (_text(row.get('activityName')), _text(row.get('name')), _text(row.get('group')))
+    found = collections.defaultdict(dict)
+    for token, places in uses.items():
+        wanted = PROPERTY_VARIABLE_NAMES.get(token.lower())
+        owners = {owner(r) for sheet, _l, r in places if sheet == 'properties'}
+        if not wanted or len(owners) != 1 or any(sheet != 'properties' for sheet, _l, _r in places):
+            continue
+        mine = next(iter(owners))
+        rows = [label for label, r in properties.iterrows()
+                if owner(r) == mine and _text(r.get('propertyName')).lower() == wanted]
+        if len(rows) == 1 and not own_variable(rows[0]):
+            found[mine][token] = rows[0]
+    out = {}
+    for mine, tokens in found.items():
+        values = {t.lower(): _number(properties.at[label, 'amount']) for t, label in tokens.items()}
+        if any(v is None for v in values.values()):
+            continue
+        formulas = [(_text(r.get('mathematicalRelation')), _number(r.get('amount')))
+                    for _l, r in properties.iterrows()
+                    if owner(r) == mine and _text(r.get('mathematicalRelation'))]
+        results = [(_evaluate(f, values), amount) for f, amount in formulas]
+        if formulas and all(got is not None and amount is not None
+                            and abs(got - amount) <= _FORMULA_TOLERANCE * max(abs(amount), 1e-9)
+                            for got, amount in results):
+            out[mine] = tokens
+    return out
 
 LIVESTOCK_WORDS = ('cattle', 'cow', 'dairy', 'calf', 'calves', 'heifer', 'bull', 'suckler',
                    'goat', 'sheep', 'lamb', 'pig', 'swine', 'sow', 'piglet', 'poultry',
@@ -292,9 +405,101 @@ def is_livestock(sheets: dict) -> bool:
     return any(re.search(rf'\b{w}\b', names) for w in LIVESTOCK_WORDS)
 
 
+def derive_mandatory(known: dict, unit: str) -> dict:
+    """
+    The mandatory properties of an own product that follow from the ones it
+    has: {property: value} for those not in `known`.  1 kg of a product
+    weighs 1 kg; a farm product carries no fossil carbon; the rest is the two
+    equations (wet = dry + water, content = water / dry).  The non-fossil
+    carbon content is the product's own and never derived.
+    """
+    values = {k: v for k, v in known.items() if v is not None}
+    derived = {}
+
+    def put(prop, value):
+        if prop not in values and value is not None and value >= 0:
+            values[prop] = derived[prop] = value
+
+    if unit == 'kg':
+        put('wet mass', 1.0)
+    put('carbon content, fossil', 0.0)
+    for _ in range(3):
+        wet, dry = values.get('wet mass'), values.get('dry mass')
+        water, content = values.get('water in wet mass'), values.get('water content')
+        if wet is not None and dry is not None:
+            put('water in wet mass', wet - dry)
+        if wet is not None and water is not None:
+            put('dry mass', wet - water)
+        if dry is not None and water is not None:
+            put('wet mass', dry + water)
+            if dry:
+                put('water content', water / dry)
+        if content is not None and dry is not None:
+            put('water in wet mass', content * dry)
+        if content is not None and wet is not None and 'dry mass' not in values:
+            put('dry mass', wet / (1 + content))
+    return derived
+
+
+def equation_repairs(wet, dry, water, content, unit, tolerance=0.01) -> tuple:
+    """
+    How the four mass properties can be made consistent: ([(label,
+    {property: value})], why).  One repair when one equation still holds --
+    the other three values agree, so the fourth is the one off -- else the
+    repairs that keep the wet mass and one other value, for a human to pick.
+    """
+    def close(a, b):
+        return abs(a - b) <= tolerance * max(abs(a), abs(b), 1e-12)
+
+    holds_mass = close(wet, dry + water)
+    holds_content = bool(dry) and close(content, water / dry)
+    if holds_mass and not holds_content and dry:
+        return ([('water content = water in wet mass / dry mass',
+                  {'water content': water / dry})],
+                'wet mass = dry mass + water in wet mass holds, so the water content is the '
+                'value off')
+    if holds_content and not holds_mass:
+        if unit == 'kg' and close(wet, 1.0):
+            # 1 kg of product weighs 1 kg: the dry mass and water are scaled wrong.
+            new_dry = wet / (1 + content)
+            return ([('dry mass and water in wet mass from the water content',
+                      {'dry mass': new_dry, 'water in wet mass': wet - new_dry})],
+                     '1 kg of the product weighs 1 kg, and the water content agrees with the '
+                     'ratio of water to dry mass, so the two are scaled wrong')
+        return ([('wet mass = dry mass + water in wet mass', {'wet mass': dry + water})],
+                'the water content agrees with water in wet mass / dry mass, so the wet mass '
+                'is the value off')
+    repairs = []
+    if dry and wet > dry:
+        repairs.append(('keep wet and dry mass', {'water in wet mass': wet - dry,
+                                                  'water content': (wet - dry) / dry}))
+    if wet > water > 0:
+        repairs.append(('keep wet mass and water in wet mass', {
+            'dry mass': wet - water, 'water content': water / (wet - water)}))
+    if content > 0:
+        new_dry = wet / (1 + content)
+        repairs.append(('keep wet mass and water content', {
+            'dry mass': new_dry, 'water in wet mass': wet - new_dry}))
+    if 0 < content < 1:
+        # A water content below 1 is often the water's share of the WET mass;
+        # ecoinvent's water content is water / dry mass.
+        new_water = content * wet
+        if wet > new_water:
+            repairs.append((f'read {content:g} as the water share of the wet mass', {
+                'water in wet mass': new_water, 'dry mass': wet - new_water,
+                'water content': new_water / (wet - new_water)}))
+    unique, seen = [], set()
+    for label, repair in repairs:
+        key = tuple(sorted((k, round(v, 9)) for k, v in repair.items()))
+        if key not in seen:
+            seen.add(key)
+            unique.append((label, repair))
+    return unique, 'neither equation holds, so more than one value is off'
+
+
 def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
         Finding, exchange_prefix: str = 'exchange:', placement_column=None,
-        remembered=None, rejected=None, yield_of=None) -> list:
+        rejected=None, yield_of=None, nutrient_model=None) -> list:
     """
     Run every check on one dataset's sheets.  Returns Findings.
 
@@ -302,12 +507,12 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
     residue blanked), recording it in `applied`; everything else is
     reported.  `placement_column(name, compartment, subcompartment)` keys a
     placement decision the way the model's apply_fix moves rows;
-    `remembered(column, kind, found)` returns an answer already given for
-    the same question, so it is not asked again.  `yield_of(activityName)`
+    `rejected(key)` is True for a correction set to apply = no.  `yield_of(activityName)`
     is the activity's yield in kg/ha, or None -- what turns a comment's
-    per-hectare figure into the per-kg amount it should match.
+    per-hectare figure into the per-kg amount it should match.  `nutrient_model`
+    is the project's input_outputs.nutrient_model(): the emission factors the
+    other datasets are computed with.
     """
-    remembered = remembered or (lambda column, kind, found: None)
     rejected = rejected or (lambda key: False)    # apply = no in the Corrections sheet
     exchanges = sheets.get('exchanges')
     if exchanges is None or exchanges.empty or 'name' not in exchanges.columns:
@@ -318,9 +523,13 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
     findings: list = []
 
     def report(column, found, expected, kind, severity, note, row=ROW_EXCHANGES,
-               fixed=False, proposal='', options=()):
-        findings.append(Finding(dataset, activity, column, found, expected, kind, fixed,
-                                severity, note, row, project, proposal, options))
+               fixed=False, proposal='', options=(), activity=None):
+        # `activity`: the one the finding is about, in a workbook of several,
+        # so its answer is keyed to it and reaches its rows.
+        findings.append(Finding(dataset, activity or first_activity, column, found, expected,
+                                kind, fixed, severity, note, row, project, proposal, options))
+
+    first_activity = activity
 
     def group_of(row):
         return _text(row.get('group'))
@@ -375,16 +584,31 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                f'variance are filled from the Data Quality Guideline wherever the exchange '
                f'is lognormal; the pedigree only where the activity\'s other exchanges '
                f'carry one to take -- score the rest (DQG pedigree matrix).', ROW_UNCERTAINTY)
+    # What the activity's valid exchanges score, most often: the pedigree a
+    # wrong score most likely meant.
+    valid = [tuple(int(_number(row.get(p))) for p in PEDIGREE) for _, row in rows
+             if group_of(row) not in OWN_PRODUCTS
+             and all(_number(row.get(p)) in (1, 2, 3, 4, 5) for p in PEDIGREE)]
+    common = collections.Counter(valid).most_common(1)[0][0] if valid else None
     for name, wrong in bad_scores.items():
-        report(exchange_prefix + name, ', '.join(sorted(wrong)), 'scores 1 to 5',
+        report(exchange_prefix + name, ', '.join(sorted(wrong)),
+               'scores 1 to 5' + (f' -- the activity\'s other exchanges score '
+                                  + ', '.join(f'{p}={s}' for p, s in zip(PEDIGREE, common))
+                                  if common else ''),
                'pedigree score outside 1-5', 'BLOCKING',
                'A pedigree score must be a whole number from 1 to 5; anything else adds '
                'nothing to the variance in the .spold, so its uncertainty is understated.',
                ROW_UNCERTAINTY)
+    pesticides = _pesticide_set() if bad_variance else frozenset()
     for name, values in bad_variance.items():
-        report(exchange_prefix + name, ', '.join(sorted(values)), 'a variance above 0',
+        row = next(r for _, r in rows if _text(r['name']) == name)
+        variance, what = dqg_basic_variance(row, pesticides)
+        report(exchange_prefix + name, ', '.join(sorted(values)),
+               f'{variance} (DQG Table 10.3: {what})',
                'lognormal variance not positive', 'BLOCKING',
-               'A lognormal basic variance must be greater than 0.', ROW_UNCERTAINTY)
+               f'A lognormal basic variance must be greater than 0; the Data Quality Guideline '
+               f'gives {variance} for {what}. It is filled in automatically unless that '
+               f'correction is set to apply = no.', ROW_UNCERTAINTY)
 
     # ── Own products: the 6 mandatory properties and a price (103-109 / agri
     # 24 / agri 26), and their equations (agri 25).  Purchased inputs get
@@ -398,7 +622,7 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
     else:
         props = {}
     seen_products = set()
-    for idx, row in rows:
+    for _idx, row in rows:
         group = group_of(row)
         name = _text(row['name'])
         if group not in OWN_PRODUCTS or (name, group) in seen_products:
@@ -409,12 +633,24 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                   if _number(p.get('amount')) is not None or _text(p.get('mathematicalRelation'))}
         missing = [m for m in MANDATORY_PROPERTIES if m not in valued]
         if missing:
+            known = {k: _number(mine[k].get('amount')) for k in valued if k in mine}
+            derived = derive_mandatory(known, _text(row.get('unitName')))
+            pairs = [f'{m} = {derived[m]:.6g}' if m in derived else f'{m} = «value»'
+                     for m in missing]
+            how = '; '.join(f'{m} = {derived[m]:.6g}' for m in missing if m in derived)
+            still = [m for m in missing if m not in derived]
             report(exchange_prefix + name, 'missing: ' + ', '.join(missing),
-                   'all 6 mandatory properties with a value', 'mandatory properties missing',
-                   'BLOCKING',
+                   (f'{how}' if how else 'all 6 mandatory properties with a value')
+                   + (f' -- still to be given: {", ".join(still)}' if how and still else ''),
+                   'mandatory properties missing', 'BLOCKING',
                    f'{group} "{name}" needs wet mass, dry mass, water content, water in wet '
                    f'mass and both carbon contents; without them the mass and carbon '
-                   f'balances of every dataset using it break.', ROW_MANDATORY)
+                   f'balances of every dataset using it break.'
+                   + (f' Derived from what the product has (wet mass = dry mass + water in wet '
+                      f'mass, water content = water in wet mass / dry mass, 1 kg of product '
+                      f'weighs 1 kg, a farm product carries no fossil carbon): {how}.'
+                      if how else ''),
+                   ROW_MANDATORY, proposal='; '.join(pairs))
         if 'price' not in valued:
             report(exchange_prefix + name, 'no price', 'a price in EUR2005',
                    'price missing', 'BLOCKING',
@@ -439,6 +675,8 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                    ROW_ORPHAN, proposal=near[0] if len(near) == 1 else '')
 
     # Property equations, on every exchange that states all four.
+    md_props = master_data().get('properties', {})
+    units = {(_text(r['name']), group_of(r)): _text(r.get('unitName')) for _, r in rows}
     for (name, group), mine in props.items():
         values = {k: _number(mine[k].get('amount')) for k in
                   ('wet mass', 'dry mass', 'water in wet mass', 'water content') if k in mine}
@@ -452,12 +690,38 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
         if dry and abs(content - water / dry) > 0.01 * max(abs(content), 1e-9):
             problems.append(f'water content {content:g} != water in wet mass / dry mass '
                             f'= {water / dry:g}')
-        if problems:
-            report(exchange_prefix + name, '; '.join(problems), 'consistent properties',
-                   'property equations do not hold', 'BLOCKING',
-                   'wet mass = dry mass + water in wet mass, and water content = water in '
-                   'wet mass / dry mass. Which value is wrong is not derivable, so none is '
-                   'changed.', ROW_EQUATIONS)
+        if not problems:
+            continue
+        # A bought input carrying Master Data's own values: the inconsistency
+        # is Master Data's, and there is nothing in the dataset to correct.
+        md = md_props.get(name) or {}
+        if group not in OWN_PRODUCTS and md and all(
+                k in md and abs(v - md[k]['amount']) <= 0.01 * max(abs(md[k]['amount']), 1e-12)
+                for k, v in values.items()):
+            report(exchange_prefix + name, '; '.join(problems), 'Master Data\'s values, as they are',
+                   'property equations do not hold in Master Data', 'INFO',
+                   f'These are Master Data\'s own values for "{name}", which do not satisfy the '
+                   f'equations themselves; the dataset follows Master Data, as it must, so there '
+                   f'is nothing to correct here. Worth reporting to the Master Data maintainers.',
+                   ROW_EQUATIONS)
+            continue
+        repairs, why = equation_repairs(wet, dry, water, content, units.get((name, group), ''))
+
+        def answer(repair):
+            return '; '.join(f'{k} = {v:.6g}' for k, v in repair.items())
+
+        expected = ('\n'.join(f'{label}: {answer(r)}' for label, r in repairs)
+                    if len(repairs) > 1 else answer(repairs[0][1]) if repairs
+                    else 'consistent properties')
+        report(exchange_prefix + name, '; '.join(problems), expected,
+               'property equations do not hold', 'BLOCKING',
+               f'wet mass = dry mass + water in wet mass, and water content = water in wet '
+               f'mass / dry mass: {why}.'
+               + (' The corrected value is proposed.' if len(repairs) == 1 else
+                  ' Each reading of which values are right is offered: pick the one the '
+                  'data support.' if repairs else ''),
+               ROW_EQUATIONS, proposal=answer(repairs[0][1]) if len(repairs) == 1 else '',
+               options=[(label, answer(r)) for label, r in repairs] if len(repairs) > 1 else ())
 
     # ── Against Master Data: unit, and property values (96 / agri 20, 24).
     index = master_data()
@@ -508,18 +772,26 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
         else:
             expected = None             # the dataset's own product: new, its own unit
         if expected and expected != unit:
-            report(exchange_prefix + name, unit, expected, 'unit differs from Master Data',
-                   'BLOCKING',
+            factor = unit_factor(unit, expected)
+            amounts = [_number(r.get('amount')) for _, r in rows
+                       if _text(r['name']) == name and group_of(r) == group]
+            converted = '; '.join(f'{a:g} {unit} = {a * factor:.6g} {expected}'
+                                  for a in amounts if a is not None) if factor else ''
+            report(exchange_prefix + name, unit, converted or expected,
+                   'unit differs from Master Data', 'BLOCKING',
                    f'Master Data defines "{name}" in {expected}, the dataset gives {unit}. '
-                   f'Either the wrong flow was chosen or the amount needs converting '
-                   f'(e.g. MJ to kWh, m2a to m2*year) -- not changed automatically, since '
-                   f'the amount would change with it.', ROW_UNIT, proposal=expected)
+                   + (f'In {expected} the amount is {factor:.6g} times the one in {unit}: yes '
+                      f'converts it, unit and amount together.' if factor else
+                      f'There is no conversion from {unit} to {expected}: the wrong flow was '
+                      f'chosen, or the amount must be recalculated by hand -- not changed '
+                      f'automatically.'),
+                   ROW_UNIT, proposal=expected if factor else '')
 
     if props and md_props:
         for (name, group), mine in props.items():
             if group in OWN_PRODUCTS or group in ELEMENTARY or name not in md_props:
                 continue
-            deviations = []
+            deviations, defaults = [], []
             for prop, p in mine.items():
                 if prop == 'price' or prop not in md_props[name]:
                     continue
@@ -530,13 +802,14 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                     abs(actual - default) / abs(default) > 0.01
                 if off and not _text(p.get('comment')):
                     deviations.append(f'{prop}: {actual:g} (Master Data {default:g})')
+                    defaults.append(f'{prop} = {default:.6g} {md_props[name][prop]["unitName"]}')
             if deviations:
-                report(exchange_prefix + name, '; '.join(deviations),
-                       'the Master Data default, or a comment saying why not',
+                report(exchange_prefix + name, '; '.join(deviations), '; '.join(defaults),
                        'property deviates from Master Data', 'ACCEPTABLE_FOR_NOW',
                        'A property more than 1 % off its Master Data default needs a comment '
                        'explaining the deviation (a measured value is legitimate), or the '
-                       'default. Not overwritten: it may be real data.', ROW_PROPERTY_VALUES)
+                       'default -- yes sets the Master Data values. Not overwritten on its own: '
+                       'it may be real data.', ROW_PROPERTY_VALUES, proposal='; '.join(defaults))
 
     # ── The same flow entered twice (69-71).
     keys = {}
@@ -549,8 +822,10 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
         if len(items) > 1:
             where = '/'.join(k for k in key[3:5] if k) or key[1]
             amounts = ', '.join(_text(r.get('amount')) for r in items)
+            total = sum(_number(r.get('amount')) or 0.0 for r in items)
             report(exchange_prefix + key[2], f'{len(items)} rows in {where} (amounts {amounts})',
-                   'one row per flow', 'flow entered more than once', 'ACCEPTABLE_FOR_NOW',
+                   f'one row of {total:.6g} {_text(items[0].get("unitName"))}',
+                   'flow entered more than once', 'ACCEPTABLE_FOR_NOW',
                    'The same flow in the same place more than once -- usually an '
                    'undocumented split (enteric and manure methane, say). Document the split '
                    'in the comment, then merge; not merged automatically, since merging '
@@ -590,22 +865,63 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                 if column in frame.columns:
                     defined |= {_text(v).lower() for v in frame[column] if _text(v)}
     undefined = {}
+    uses = collections.defaultdict(list)          # token -> [(sheet, row label, row)]
     for sheet_name in ('exchanges', 'properties', 'parameters'):
         frame = sheets.get(sheet_name)
         if frame is None or frame.empty or 'mathematicalRelation' not in frame.columns:
             continue
-        for _, row in frame.iterrows():
+        for label, row in frame.iterrows():
             formula = _text(row.get('mathematicalRelation'))
             if not formula:
                 continue
             stripped = re.sub(r'"[^"]*"|\'[^\']*\'', ' ', formula)
             for token in re.findall(r'[A-Za-z_][A-Za-z0-9_]*', stripped):
                 if token.lower() not in defined and token.lower() not in FORMULA_WORDS:
-                    undefined.setdefault(token, set()).add(_text(row.get('name')) or sheet_name)
+                    # Where it is, as the provider finds it: the property row
+                    # of a product, not the product's exchange row.
+                    where = _text(row.get('name')) or sheet_name
+                    if sheet_name == 'properties' and _text(row.get('propertyName')):
+                        where = f'the {_text(row.get("propertyName"))} property of "{where}"'
+                    elif sheet_name != 'exchanges' or not _text(row.get('name')):
+                        where = f'the {sheet_name} sheet' if where == sheet_name else f'"{where}"'
+                    else:
+                        where = f'"{where}"'
+                    undefined.setdefault(token, set()).add(where)
+                    uses[token].append((sheet_name, label, row))
+    # A property's formula written with the mass properties' usual names ('WM-
+    # WWM' for the dry mass) needs those names as the variables of the same
+    # product's properties -- the checklist's own rule (74).  Given them where
+    # the product has each property once and its formulas then give exactly
+    # the amounts it states; anything else is left to the review.
+    for owner, tokens in _property_variables(sheets, uses).items():
+        name = owner[1]
+        key = f'{project}||{dataset}|{exchange_prefix}{name}|{PROPERTY_VARIABLES_KIND}'
+        if rejected(key):
+            continue
+        properties = sheets['properties']
+        if 'variableName' not in properties.columns:
+            properties['variableName'] = None
+        if properties['variableName'].dtype != object:
+            properties['variableName'] = properties['variableName'].astype(object)
+        for token, label in tokens.items():
+            properties.at[label, 'variableName'] = token
+            undefined.pop(token, None)
+        said = '; '.join(f'{token} on its {_text(properties.at[label, "propertyName"])}'
+                         for token, label in tokens.items())
+        applied[key] = (f'{name!r}: variableName {said} -- the names its property formulas use', dataset)
+        report(exchange_prefix + name, f'formulas use {", ".join(tokens)}, defined nowhere', said,
+               PROPERTY_VARIABLES_KIND, 'WARNING',
+               f'The property formulas of "{name}" use {", ".join(tokens)}, the usual names of its '
+               f'mass properties, which no row defined. Each is now the variableName of that '
+               f'property; the formulas give the amounts the properties state.', ROW_FORMULA,
+               fixed=True)
+    import difflib
     for token, where in undefined.items():
-        report(f'formula variable:{token}', token, 'a defined variableName',
+        near = difflib.get_close_matches(token.lower(), sorted(defined), n=1, cutoff=0.8)
+        report(f'formula variable:{token}', token,
+               f'{near[0]} (the defined variable closest to it)' if near else 'a defined variableName',
                'formula uses an undefined variable', 'BLOCKING',
-               f'"{token}" is used in the mathematicalRelation of {", ".join(sorted(where)[:5])} '
+               f'"{token}" is used in the mathematicalRelation of {"; ".join(sorted(where)[:5])} '
                f'but is no variableName or parameter of this dataset, so the formula cannot '
                f'be evaluated (a shifted cell often lands text here).', ROW_FORMULA)
 
@@ -645,9 +961,15 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
     # ── The amount agrees with the figure its comment states (69 / agri 8).
     _comment_amounts(exchanges, yield_of, exchange_prefix, report)
 
-    if is_livestock(sheets):
+    # ── Every input with the outputs it implies, the correct amounts with it.
+    import input_outputs
+    livestock = is_livestock(sheets)
+    input_outputs.check(sheets, report, exchange_prefix, livestock, _pesticide_set(),
+                        nutrient_model, input_outputs.emission_settings(project))
+
+    if livestock:
         findings.extend(_livestock(sheets, rows, dataset, activity, project, Finding,
-                                   exchange_prefix, md_inter))
+                                   exchange_prefix, md_inter, placement_column))
     return findings
 
 
@@ -703,17 +1025,24 @@ def _is_year(text: str) -> bool:
     return re.fullmatch(r'(?:19|20)\d\d', text) is not None
 
 
-def _explain_ratio(ratio: float, comment: str) -> str:
-    """When the amount is the stated figure times another number the comment
-    names (55 interventions, 2 passes), say so: it is then usually the
-    comment's 'total' that is per intervention."""
+def _count_behind(ratio: float, comment: str):
+    """The other number of the comment the amount is the stated figure times
+    (55 interventions, 2 passes), or None."""
     for text in re.findall(_NUM, comment):
         number = _figure(text)
         if number > 1 and not _is_year(text) and abs(ratio / number - 1) < 0.02:
-            return (f' The amount is {number:g} times the stated figure, and {number:g} is '
-                    f'another number in the comment -- the figure may be per '
-                    f'operation rather than the total.')
-    return ''
+            return number
+    return None
+
+
+def _explain_ratio(ratio: float, comment: str) -> str:
+    """When the amount is the stated figure times another number the comment
+    names, say so: it is then usually the comment's 'total' that is per
+    intervention."""
+    number = _count_behind(ratio, comment)
+    return (f' The amount is {number:g} times the stated figure, and {number:g} is '
+            f'another number in the comment -- the figure may be per '
+            f'operation rather than the total.') if number else ''
 
 
 def _comment_amounts(exchanges, yield_of, prefix, report) -> None:
@@ -760,22 +1089,60 @@ def _comment_amounts(exchanges, yield_of, prefix, report) -> None:
             every = 'Both' if len(factors) == 2 else f'All {len(factors)}'
             common = (f' {every} per-hectare figures of this activity are off by the '
                       f'same factor {factor:.3g}: the amounts look computed with a yield of '
-                      f'{yield_kg_ha / factor:.6g} kg/ha, not the {yield_kg_ha:.6g} kg/ha the land '
-                      f'occupation gives -- check the yield and the occupation first.')
+                      f'{yield_kg_ha / factor:.6g} kg/ha, not the {yield_kg_ha:.6g} kg/ha of the '
+                      f'dataset. The amounts follow the dataset\'s yield; if that yield is the '
+                      f'wrong one, correct the yield instead.')
         for name, unit, amount, comment, stated, actual, _t, what, basis in mismatches:
             ratio = actual / stated
             off = f'{ratio:.3g} times the stated figure' if ratio > 2 or ratio < 0.5 \
                 else f'{abs(ratio - 1):.0%} off'
+            # The amount the comment gives: a per-hectare figure back to per
+            # unit of product at the activity's yield.
+            right = stated * product / yield_kg_ha if basis == 'per ha' else stated
+            # One yield behind every figure: the amounts follow the dataset's
+            # yield, so the one for it is proposed (a field operation's is
+            # recomputed by the diesel model instead).  A figure per operation
+            # (the amount is it times another number of the comment): the
+            # amount is most likely right and the comment's "total" is per
+            # operation -- kept, with the total per hectare added to the
+            # comment, is proposed; the amount the comment gives is the other
+            # choice.
+            yield_suspect = bool(common) and basis == 'per ha'
+            # A field operation's amount is the diesel model's (its passes
+            # over the yield): run again with the yield, it recomputes it --
+            # its passes included, which a typed amount would take on trust.
+            recompute = yield_suspect and unit == 'ha'
+            per_operation = '' if yield_suspect else _explain_ratio(ratio, comment)
+            count = _count_behind(ratio, comment) if per_operation else None
+            unit_word = 'm3 of water' if unit == 'm3' else unit
+            keep = (f'{name} = {amount:g} {unit} -- In total {actual:.4g} {unit_word} per hectare '
+                    f'({count:g} x {stated:g}).'
+                    if count and basis == 'per ha' and unit in ('m3', 'kWh') else '')
+            options = ((f'Keep the amount: {stated:g} is per operation, {count:g} operations',
+                        keep), ('The amount the comment states', f'{right:.6g}')) if keep else ()
             report(prefix + name, f'{amount:g} {unit}: {basis} {actual:.4g}',
-                   f'{stated:.4g}, as the comment states ({what})',
+                   f'{right:.6g} {unit} -- the amount for {stated:.4g} {basis}, as the comment '
+                   f'states ({what})'
+                   + ('; or keep the amount and say in the comment the figure is per operation'
+                      if per_operation else ''),
                    'amount contradicts its comment', 'BLOCKING',
                    f'The comment says {what}, but the amount gives {actual:.4g} '
                    f'({basis}{f" at a yield of {yield_kg_ha:.6g} kg/ha" if basis == "per ha" else ""}), '
-                   f'{off}.'
-                   + (common if common and basis == 'per ha' else _explain_ratio(ratio, comment))
-                   + ' Which of the two is wrong is not derivable, so neither is changed: '
-                     'correct the amount or the comment.', ROW_COMMENT_AMOUNTS)
-        _check_splits(rows, prefix, report)
+                   f'{off}. The amount that matches the comment is {right:.6g} {unit}.'
+                   + (common if yield_suspect else per_operation)
+                   + (' The field operations are the diesel model\'s: run the full pipeline and it '
+                      'computes them again with the dataset\'s yield.' if recompute else
+                      ' yes sets the amount for it.' if yield_suspect else
+                      ' Proposed: keep the amount and add the total per hectare to the comment; '
+                      'or take the amount the comment states.' if keep else
+                      ' Which of the two is wrong is not derivable: correct the amount or the '
+                      'comment.' if per_operation else
+                      ' Which of the two is wrong is not derivable: yes sets the amount the '
+                      'comment gives, or correct the comment.'),
+                   ROW_COMMENT_AMOUNTS,
+                   proposal=keep or ('' if per_operation or recompute else f'{right:.6g}'),
+                   options=options, activity=activity_name or None)
+        _check_splits(rows, prefix, report, activity_name)
     if unchecked:
         report('exchanges (comment figures)', ', '.join(sorted(unchecked)),
                'a yield, to compare per-hectare figures with', 'comment figures not checked',
@@ -852,14 +1219,23 @@ def _claims(name, unit, amount, comment, per_ha, product, operations):
                         f'{match.group(1)} kg of diesel per hectare at {lcv.group(1)} MJ/kg')
             return claims
 
-        water, kwh = _WATER_RE.search(comment), _KWH_RE.search(comment)
+        # Of several figures ("30 m3 of water" per intervention, "in total
+        # 1653 m3 of water per hectare") the one that matches the amount.
+        def closest(matches):
+            if per_ha is None:
+                raise LookupError
+            actual = per_ha(amount)
+            return min(matches, key=lambda m: abs(math.log(max(_figure(m.group(1)), 1e-12)
+                                                          / max(actual, 1e-12))))
+
+        water, kwh = list(_WATER_RE.finditer(comment)), list(_KWH_RE.finditer(comment))
         if unit == 'm3' and water:
-            per_hectare(_figure(water.group(1)), water.group(1),
-                        f'{water.group(1)} m3 of water per hectare')
+            figure = closest(water).group(1)
+            per_hectare(_figure(figure), figure, f'{figure} m3 of water per hectare')
             return claims
         if unit == 'kWh' and kwh and water:
-            per_hectare(_figure(kwh.group(1)), kwh.group(1),
-                        f'{kwh.group(1)} kWh per hectare')
+            figure = closest(kwh).group(1)
+            per_hectare(_figure(figure), figure, f'{figure} kWh per hectare')
             return claims
     except LookupError:
         return None
@@ -877,7 +1253,7 @@ def _claims(name, unit, amount, comment, per_ha, product, operations):
     return claims
 
 
-def _check_splits(rows, prefix, report) -> None:
+def _check_splits(rows, prefix, report, activity_name='') -> None:
     """'emissions of a.i. in air (9%), water (1%) and soil (90%)': each
     compartment's row is that share of the substance's emissions."""
     if 'compartment' not in rows.columns:
@@ -908,16 +1284,29 @@ def _check_splits(rows, prefix, report) -> None:
         off = [f'{c} {actual[c]:.1f}% (stated {stated[c]:g}%)' for c in sorted(actual)
                if abs(actual[c] - stated[c]) > 1.0]
         if off:
+            # The total kept, shared out as the comment says.
+            right = {c: total * stated[c] / 100 for c in amounts}
+            places = {}
+            for row in members:
+                places.setdefault(_text(row.get('compartment')).lower(), []).append(row)
+            lines = [f"{name} ({_text(r.get('compartment'))} / {_text(r.get('subcompartment'))}) = "
+                     f"{right[c]:.6g} {_text(r.get('unitName'))}"
+                     for c, (r, *more) in places.items() if not more]
             report(prefix + name, '; '.join(off),
-                   ', '.join(f'{c} {s:g}%' for c, s in stated.items()),
+                   ', '.join(f'{c} {s:g}% = {right[c]:.6g}' for c, s in stated.items() if c in right)
+                   + f' (of the {total:.6g} emitted in all)',
                    'amount contradicts its comment', 'BLOCKING',
                    f'The comment splits the emissions of {name} into air, water and soil '
                    f'shares that the amounts do not follow. Which is wrong is not derivable, '
-                   f'so neither is changed: correct the amounts or the comment.',
-                   ROW_COMMENT_AMOUNTS)
+                   f'so neither is changed: yes shares the total out as the comment states, or '
+                   f'correct the comment.',
+                   ROW_COMMENT_AMOUNTS,
+                   proposal='\n'.join(lines) if len(lines) == len(places) else '',
+                   activity=activity_name or None)
 
 
-def _livestock(sheets, rows, dataset, activity, project, Finding, prefix, md_inter) -> list:
+def _livestock(sheets, rows, dataset, activity, project, Finding, prefix, md_inter,
+               placement_column=None) -> list:
     """The livestock skill's structure and naming checks (methodology §1-§6)."""
     findings = []
 
@@ -931,14 +1320,17 @@ def _livestock(sheets, rows, dataset, activity, project, Finding, prefix, md_int
     meta = sheets.get('meta')
     act = ' '.join(_text(v).lower() for v in meta.get('activityName', [])) if meta is not None else ''
 
-    # Nitrate leaches to ground water (§6).
+    # Nitrate leaches to ground water (§6).  A placement, so yes moves the row
+    # (a flow-name answer would have renamed Nitrate to 'water/ground-').
     for _, r in rows:
-        if _text(r['name']) == 'Nitrate' and (
-                _text(r.get('compartment')), _text(r.get('subcompartment'))) != ('water', 'ground-'):
-            report(prefix + 'Nitrate', f"{_text(r.get('compartment'))}/{_text(r.get('subcompartment'))}",
-                   'water/ground-', 'nitrate not to ground water', 'BLOCKING',
+        place = (_text(r.get('compartment')), _text(r.get('subcompartment')))
+        if _text(r['name']) == 'Nitrate' and place != ('water', 'ground-'):
+            column = placement_column('Nitrate', *place) if placement_column else prefix + 'Nitrate'
+            report(column, f'{place[0]} / {place[1]}', 'water / ground-',
+                   'nitrate not to ground water', 'BLOCKING',
                    'In a livestock dataset nitrate leaching goes to water / ground- '
-                   '(livestock methodology §6).', proposal='water/ground-')
+                   '(livestock methodology §6).',
+                   proposal='water / ground-' if placement_column else '')
             break
 
     # Herd structure (§1-§2) -- cattle.

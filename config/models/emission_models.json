@@ -1,0 +1,32 @@
+{
+  "_about": "The emission models a project uses for the outputs the review computes and the model corrects (meta_model/input_outputs.py). They are not verified models: each is chosen for its project. A project not listed here gets the findings -- an input without its outputs, outputs that do not add up -- with no amounts computed and nothing corrected automatically.",
+  "ILCIDAF project full": {
+    "irrigation": {
+      "_about": "Water outputs of the irrigation (WFLDB blue-water balance): to air the share the crop consumes (the efficiency: the one the dataset states, else its technique's), the rest to surface and ground water.",
+      "efficiency": {"drip": 0.9, "sprinkler": 0.75, "surface": 0.45},
+      "efficiency_source": "FAO 1989",
+      "not_consumed_to_surface": 0.8,
+      "balance_source": "WFLDB",
+      "crop_technique": {"citrus orchards": "drip", "olive groves": "drip", "vineyards": "drip"},
+      "technique_in_comment": true
+    },
+    "water_for_spraying": {
+      "_about": "Water taken in to spray the fertilisers and plant protection products: evaporates, to air.",
+      "to_air": true
+    },
+    "nutrients": {
+      "_about": "Missing or off nitrogen and phosphorus emissions, computed with the factors the project's other datasets use, and applied automatically. The values below fill what the datasets do not show.",
+      "apply_automatically": true,
+      "nox_per_n2o": 0.21,
+      "nox_source": "ecoinvent's Swiss crop datasets (Nemecek and Schnetzer 2011)",
+      "organic_nh3_n_per_n": 0.2,
+      "organic_nh3_source": "IPCC 2006 tier 1",
+      "n2o_direct_n_per_n": 0.01,
+      "manure_n_per_dry_mass": {"manure, liquid, cattle": 0.03681, "manure, solid, cattle": 0.02734,
+                                "manure, liquid, swine": 0.1},
+      "manure_n_source": "ecoinvent 3.12's own crops that apply it",
+      "manure_p2o5": {"manure, liquid, cattle": [1.5, "m3"], "manure, solid, cattle": [2.7, "t"]},
+      "manure_p2o5_source": "the WFLDB guidelines"
+    }
+  }
+}

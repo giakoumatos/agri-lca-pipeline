@@ -28,13 +28,11 @@ What it does, per dataset:
 
 Deterministic deviations are fixed; anything needing judgement (a changed
 figure, prose that diverges beyond its slots) is reported for a human -- once.
-A human answer to a recurring issue (a mis-typed flow name, an off-template
-sentence) is remembered in meta_model_decisions.json and reused automatically
-on every other dataset that carries the exact same issue, so a project of
-hundreds of datasets needs one decision per DISTINCT issue, not one per
-dataset. A missing value that genuinely differs by dataset (a yield, a blank
-comment with nothing to derive it from) is never cached -- see
-is_cacheable_value().
+A human answer is written into the dataset when it is applied -- one answer
+in the review window can serve every dataset with the same issue -- and kept
+per dataset in the project's review workbook, so a full run (which starts
+from the input) applies it again and a "keep" is not asked again (see
+REUSABLE_KINDS and answer_lasts).
 
 Nothing about crops, regions, ISIC codes or constant values is hardcoded. All
 of it is induced per project into meta_profile.py by build_meta_spec.py, so the
@@ -47,7 +45,7 @@ PIPELINE POSITION:
     which starts each working copy in output/ afresh from input datasets/
     and corrects it -- so the three calculators build on well-mapped
     exchanges -- and again after them.  Everything it decides is reproduced
-    on every run (its rules, the fix-sheet answers, the remembered decisions,
+    on every run (its rules, the answers kept in the review workbook,
     and no correction marked 'no'), so it does not matter whether this model
     or the calculators run first.  Run on its own, it works on the same
     working copy; a dataset with none yet is brought in directly
@@ -67,6 +65,7 @@ import argparse
 import collections
 import contextlib
 import io
+import time
 from datetime import datetime
 
 import pandas as pd
@@ -98,6 +97,8 @@ except ImportError:                      # not induced yet
 import check_metadata_nomenclature as checks
 import generate_metadata as gen
 import meta_facts
+import comment_checks                    # every comment read as a reviewer reads it
+import your_edits                        # your edits in the output workbooks win
 
 
 PROFILES = dict(getattr(meta_profile, 'PROFILES', {}) or {}) if meta_profile else {}
@@ -124,11 +125,11 @@ class Finding:
 
     __slots__ = ('project', 'dataset', 'activity', 'column', 'found', 'expected',
                  'kind', 'fixed', 'severity', 'note', 'checklist_row', 'proposal',
-                 'options')
+                 'options', 'origin', 'request')
 
     def __init__(self, dataset, activity, column, found, expected, kind, fixed=False,
                  severity='WARNING', note='', checklist_row='', project='',
-                 proposal='', options=()):
+                 proposal='', options=(), origin='', request=''):
         self.project       = project
         self.dataset       = dataset
         self.activity      = activity
@@ -151,6 +152,11 @@ class Finding:
         # offered as `proposal`, so a row with options needs no other handling.
         self.options       = list(options or ())
         self.proposal      = proposal or (self.options[0][1] if self.options else '')
+        # A decision the review added (review_workbook._decisions), not a
+        # check's finding: its id there.  `request` is how the point reads to
+        # the data provider once it is sent to them; empty keeps it internal.
+        self.origin        = origin
+        self.request       = request
 
     def as_row(self) -> dict:
         def clip(v, n=300):
@@ -683,6 +689,485 @@ def derive_yield(row, exchanges=None):
     return yield_per_ha
 
 
+DIESEL_SYNC_KIND = 'diesel follows its field operation'
+
+
+def sync_diesel(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    Every "diesel used in <operation>" row the diesel model wrote with its
+    figure per hectare ("The diesel consumption of this field operation is
+    X kg per hectare") is X times its field operation's amount (ha per kg) --
+    the diesel model's own formula.  An operation's amount changed afterwards
+    (an answer, a split-Excel edit, a hand edit) would leave its diesel stale,
+    so the diesel is set again from it.  apply = no in Corrections keeps it.
+    """
+    import skill_checks
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'amount', 'comment'} <= set(exchanges.columns):
+        return []
+    names = exchanges['name'].astype(str).str.strip()
+    activities = (exchanges['activityName'].astype(str).str.strip()
+                  if 'activityName' in exchanges.columns else pd.Series('', index=exchanges.index))
+    units = (exchanges['unitName'].astype(str).str.strip() if 'unitName' in exchanges.columns
+             else pd.Series('', index=exchanges.index))
+    changes = []
+    for idx in exchanges.index[names.str.lower().str.startswith('diesel used in ')]:
+        match = skill_checks._DIESEL_PASS_RE.search(str(exchanges.at[idx, 'comment'] or ''))
+        if not match:
+            continue                              # case 2 (a share of a total): its own formula
+        operation = re.sub(r'^diesel used in\s+', '', names[idx], flags=re.I)
+        owner = exchanges.index[(names == operation) & (activities == activities[idx]) & (units == 'ha')]
+        if len(owner) != 1:
+            continue
+        per_ha = float(match.group(1).replace(',', '.'))
+        hectares = pd.to_numeric(exchanges.at[owner[0], 'amount'], errors='coerce')
+        current = pd.to_numeric(exchanges.at[idx, 'amount'], errors='coerce')
+        if pd.isna(hectares) or pd.isna(current):
+            continue
+        right = per_ha * float(hectares)
+        if abs(right - current) <= 1e-6 * max(abs(right), 1e-12):
+            continue
+        key = f'{project}||{dataset}|exchange:{names[idx]}|{DIESEL_SYNC_KIND}'
+        if _fix_rejected(key):
+            continue
+        exchanges.at[idx, 'amount'] = right
+        applied[key] = (f'{names[idx]!r}: {current:.6g} -> {right:.6g} kg '
+                        f'({per_ha:g} kg/ha x {float(hectares):.6g} ha/kg of {operation!r})', dataset)
+        changes.append(Finding(dataset, activities[idx], EXCHANGE_PREFIX + names[idx],
+                               f'{current:.6g} kg', f'{right:.6g} kg', DIESEL_SYNC_KIND, True,
+                               'WARNING',
+                               f'{per_ha:g} kg of diesel per hectare and pass x the '
+                               f'{float(hectares):.6g} ha/kg of {operation!r}, which was changed '
+                               f'since the diesel was calculated.', '9 (agri)', project,
+                               f'{right:.6g}'))
+    return changes
+
+
+def stated_yield(row):
+    """The yield the dataset states in its general comment (kg/ha), or None."""
+    found = spec.find_yield(row.get('generalComment'))
+    value = spec.format_yield(found.group('value')) if found else None
+    return float(value) if value else None
+
+
+def activity_yield(sheets: dict, activity: str):
+    """The yield an activity's per-hectare figures are computed with: the one
+    its general comment states -- as the diesel model rounds the passes with --
+    or, with none stated, the one its land occupation gives."""
+    row = _answer_row(sheets, activity)
+    if row is None:
+        return None
+    return stated_yield(row) or derive_yield(row, sheets.get('exchanges'))
+
+
+# ── Land occupation from the yield ──────────────────────────────────────────
+# The occupation is the land a kg of product holds: period x 10000 m2 / yield
+# (the review checklist's FO calculations) -- computed FROM the yield the
+# general comment states, as the field operations are, never the other way
+# round.  The period is one year unless the occupation's comment computes it
+# over another ("(10000x0.333)/1800kg": a four-month crop).
+
+OCCUPATION_KIND = 'land occupation follows the stated yield'
+YIELD_FROM_OCCUPATION_COMMENT_KIND = "yield line set to the occupation comment's yield"
+
+# Off by less than this, the occupation is the stated yield's, to the
+# precision both are written with.
+_OCCUPATION_TOLERANCE = 1e-4
+
+# "(10000x0.333)/1800kg", "(10000 x 4/12) / 3313 kg"; "10,000 m2a/ha by the
+# annual yield of 1,400.35 kg".
+_OCCUPATION_FORMULA_RE = re.compile(
+    r'10[.,]?000\s*(?:m2\w*(?:\s*/\s*ha)?\s*)?[x×*]\s*'
+    r'(?P<period>\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?)\s*\)?\s*/\s*(?P<yield>\d[\d.,]*)\s*kg', re.I)
+_OCCUPATION_YIELD_OF_RE = re.compile(r'\byield of\s+(?P<yield>\d[\d.,]*)\s*kg', re.I)
+_COMMENT_NUMBER_RE = re.compile(r'\d[\d.,]*\d|\d')
+
+
+def _comment_number(text: str):
+    """A figure as a comment writes it: '1,400.35', '17.089,84', '0,333', '4/12'."""
+    text = str(text).strip().rstrip('.,')
+    if '/' in text:
+        top, _, bottom = text.partition('/')
+        top, bottom = _comment_number(top), _comment_number(bottom)
+        return top / bottom if top is not None and bottom else None
+    if re.fullmatch(r'\d{1,3}(?:,\d{3})+(?:\.\d+)?', text):
+        text = text.replace(',', '')
+    elif re.fullmatch(r'\d{1,3}(?:\.\d{3})+,\d+', text):
+        text = text.replace('.', '').replace(',', '.')
+    else:
+        text = text.replace(',', '.')
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def occupation_comment_yield(comment) -> tuple:
+    """(yield kg/ha, period in years) an occupation's comment computes it
+    with, or (None, None).  A period near a whole number of months is that
+    number of months: '0.333' is the four months the comment means."""
+    text = '' if _blank(comment) else str(comment)
+    match = _OCCUPATION_FORMULA_RE.search(text)
+    if match:
+        crop_yield, period = _comment_number(match.group('yield')), _comment_number(match.group('period'))
+    else:
+        match = _OCCUPATION_YIELD_OF_RE.search(text)
+        crop_yield, period = (_comment_number(match.group('yield')), 1.0) if match else (None, None)
+    if not crop_yield or not period or period <= 0:
+        return None, None
+    months = round(period * 12)
+    if months and abs(months / 12 / period - 1) <= 0.005:
+        period = months / 12
+    return crop_yield, period
+
+
+def _clean_fraction(value: float):
+    """N when `value` is 1/N for a whole N up to 100 (a plantation's productive
+    years; 1 for a crop of one season), to the precision amounts are written
+    with; None otherwise."""
+    if not value or value <= 0:
+        return None
+    whole = round(1.0 / value)
+    return whole if 1 <= whole <= 100 and abs(whole * value - 1) <= 1e-3 else None
+
+
+def _figure_like(value: float, like: str) -> str:
+    """`value` written as the figure `like` was: its decimals, its thousands commas."""
+    decimals = len(like.rstrip('.,').split('.')[-1]) if '.' in like else 0
+    text = f'{value:,.{decimals}f}' if ',' in like and '.' in like else f'{value:.{decimals}f}'
+    return text if float(text.replace(',', '')) else f'{value:.6g}'
+
+
+def occupation_from_yield(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    Every cultivated land occupation set from the yield its activity states.
+
+    The transformations go with it when they were computed from the same yield
+    as the old occupation (10000 / yield, or that over the plantation's
+    productive years); one already right for the stated yield is kept.  The
+    figures in the occupation's comment follow the new amount; a comment with
+    no calculation in it gets one.  apply = no in Corrections keeps it all.
+
+    A yield line the model once read out of an occupation computed over part
+    of a year ('5400.01' from "(10000x0.333)/1800kg") is put back to the yield
+    the comment states first, so the occupation stays the comment's.
+    """
+    meta, exchanges = sheets.get('meta'), sheets.get('exchanges')
+    if meta is None or meta.empty or exchanges is None or exchanges.empty \
+            or not {'name', 'amount'} <= set(exchanges.columns):
+        return []
+    findings = []
+    names = exchanges['name'].astype(str).str.strip()
+    for meta_index, row in meta.iterrows():
+        activity = str(row.get('activityName') or '').strip()
+        rows = _activity_rows(row, exchanges)
+        if rows is None or rows.empty:
+            continue
+        where = dataset + (ACTIVITY_SEP + activity if activity and len(meta) > 1 else '')
+        occupation = rows[names[rows.index].str.contains(_OCCUPATION_RE, na=False)]
+        if occupation.empty:
+            continue
+        units = (occupation['unitName'] if 'unitName' in occupation.columns
+                 else pd.Series('m2*year', index=occupation.index))
+        factors = units.map(lambda u: _OCCUPATION_UNITS.get(
+            '' if _blank(u) else str(u).replace(' ', '').lower()))
+        amounts = pd.to_numeric(occupation['amount'], errors='coerce')
+        if factors.isna().any() or amounts.isna().any() or not (amounts > 0).all():
+            continue
+        old_total = float((amounts * factors).sum())
+        comments = (occupation['comment'] if 'comment' in occupation.columns
+                    else pd.Series('', index=occupation.index))
+        written_yield, period = next(
+            (found for found in map(occupation_comment_yield, comments) if found[0]),
+            (None, None))
+        stated = stated_yield(row)
+
+        # The model's own past mistake, undone: the yield line read out of an
+        # occupation of part of a year as if it were a whole one.
+        if stated and written_yield and period != 1.0 \
+                and abs(stated / written_yield - 1) > 1e-3 \
+                and abs(stated * period / written_yield - 1) <= 1e-3:
+            key = f'{project}||{where}|generalComment|{YIELD_FROM_OCCUPATION_COMMENT_KIND}'
+            if not _fix_rejected(key):
+                before = str(row.get('generalComment') or '')
+                after = spec.set_yield_line(before, written_yield)
+                meta.at[meta_index, 'generalComment'] = after
+                applied[key] = (f'yield {stated:.2f} -> {written_yield:.2f} kg/ha, the yield the '
+                                f'occupation comment computes it with', dataset)
+                findings.append(Finding(
+                    dataset, activity, 'generalComment', spec.format_yield(stated),
+                    spec.format_yield(written_yield), YIELD_FROM_OCCUPATION_COMMENT_KIND, True,
+                    'WARNING',
+                    f'The yield line said {stated:.2f} kg/ha: the land occupation read as one '
+                    f'year, while its comment computes it over {period * 12:g} months from a '
+                    f'yield of {written_yield:g} kg/ha. The yield is the comment\'s.',
+                    '28-34 (Checks) / 3 (agri)', project, spec.format_yield(written_yield)))
+                stated = written_yield
+        if not stated:
+            continue
+        period = period or 1.0
+
+        # Per reference product: a functional unit other than 1 kg holds more land.
+        product = 1.0
+        if 'group' in rows.columns:
+            reference = rows[rows['group'].astype(str).str.strip() == 'ReferenceProduct']
+            if not reference.empty and 'unitName' in reference.columns:
+                if str(reference['unitName'].iloc[0]).strip().lower() != 'kg':
+                    continue                         # the yield is not per kg of it
+                product = float(pd.to_numeric(reference['amount'], errors='coerce').iloc[0] or 1.0)
+        target = period * 10000.0 * product / stated
+        if abs(old_total / target - 1) <= _OCCUPATION_TOLERANCE:
+            continue
+        name = names[occupation.index[0]]
+        key = f'{project}||{where}|{EXCHANGE_PREFIX}{name}|{OCCUPATION_KIND}'
+        if _fix_rejected(key):
+            continue
+
+        scale = target / old_total
+        old_yield = period * 10000.0 * product / old_total
+        changes = []
+        for idx in occupation.index:
+            old = float(amounts[idx])
+            new = old * scale
+            exchanges.at[idx, 'amount'] = new
+            if 'comment' in exchanges.columns:
+                exchanges.at[idx, 'comment'] = _occupation_comment(
+                    exchanges.at[idx, 'comment'], old, new, written_yield, stated, period, units[idx])
+            changes.append(f'{names[idx]!r} {old:.6g} -> {new:.6g} {units[idx]}')
+
+        # The transformations: kept when already the stated yield's, scaled
+        # when they were the old occupation's yield's.
+        transformed = rows[names[rows.index].str.match(r'(?i)transformation,\s*(?:from|to)\b')]
+        for idx in transformed.index:
+            area = pd.to_numeric(exchanges.at[idx, 'amount'], errors='coerce')
+            unit = str(exchanges.at[idx, 'unitName'] if 'unitName' in exchanges.columns else 'm2')
+            per_m2 = {'m2': 1.0, 'ha': 10000.0}.get(unit.strip().lower())
+            if pd.isna(area) or not per_m2 or area <= 0:
+                continue
+            m2 = float(area) * per_m2
+            if _clean_fraction(m2 * stated / (10000.0 * product)):
+                continue
+            years = _clean_fraction(m2 * old_yield / (10000.0 * product))
+            if not years:
+                continue
+            new = 10000.0 * product / stated / years / per_m2
+            exchanges.at[idx, 'amount'] = new
+            changes.append(f'{names[idx]!r} {float(area):.6g} -> {new:.6g} {unit}')
+
+        applied[key] = ('; '.join(changes) + f' (from the stated yield {stated:.2f} kg/ha'
+                        + (f' over {period * 12:g} months' if period != 1.0 else '') + ')', dataset)
+        findings.append(Finding(
+            dataset, activity, EXCHANGE_PREFIX + name, f'{old_total:.6g} m2*year',
+            f'{target:.6g} m2*year', OCCUPATION_KIND, True, 'WARNING',
+            f'The occupation corresponded to a yield of {old_yield:.6g} kg/ha; the general comment '
+            f'states {stated:.2f} kg/ha, which the field operations are computed with too. '
+            f'{"One year" if period == 1.0 else f"{period * 12:g} months"} at the stated yield is '
+            f'{target:.6g} m2*year per kg. '
+            + ('The transformations computed from the same yield follow it.'
+               if len(changes) > len(occupation) else ''),
+            '22 (Checks)', project, f'{target:.6g}'))
+    return findings
+
+
+def _occupation_comment(comment, old: float, new: float, written_yield, stated: float,
+                        period: float, unit: str) -> str:
+    """The occupation's comment with its figures for the new amount: the old
+    yield and amount where it states them; a calculation added where it has none."""
+    text = '' if _blank(comment) else str(comment)
+    replaced = False
+
+    def swap(match):
+        nonlocal replaced
+        figure = match.group(0)
+        value = _comment_number(figure)
+        if value and written_yield and abs(value / written_yield - 1) <= 1e-3:
+            replaced = True
+            return _figure_like(stated, figure)
+        if value and abs(value / old - 1) <= 1e-3:
+            replaced = True
+            return _figure_like(new, figure)
+        return figure
+
+    text = _COMMENT_NUMBER_RE.sub(swap, text)
+    if replaced:
+        return text
+    calculation = (f'Calculated as 10000 m2 x {"1 year" if period == 1.0 else f"{period * 12:g}/12 year"}'
+                   f' / {stated:.2f} kg/ha (the yield in the general comment) = {new:.6g} {unit}.')
+    text = re.sub(r'\s*Calculated as 10000 m2 x [^=]*= [\d.eE+-]+ \S+\.', '', text).strip()
+    return f'{text.rstrip(".")}. {calculation}' if text else calculation
+
+
+TRANSFORMATION_KIND = 'land transformation added from the stated yield'
+
+
+def _land_yield(act):
+    """The yield an activity's land is computed from: its yield line, or --
+    before the metadata step writes that line from it -- the yield its
+    occupation's comment computes the occupation with."""
+    return input_outputs.stated_yield(act) or next(
+        (y for y, _p in (occupation_comment_yield(r['comment']) for r in act.rows
+                         if r['low'].startswith('occupation,')) if y), None)
+
+
+def transformation_from_yield(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    The land transformation of an activity that occupies land and transforms
+    none, added as the review checklist's FO calculations compute it: from
+    and to the land use occupied, 10000 m2 / the stated yield for an annual
+    crop, 10000 m2 / (the stated yield x the years of cultivation the texts
+    state) for a perennial one (input_outputs.transformation_lines).  Never
+    from the occupation's amount: where the yield or a perennial's years are
+    not stated, nothing is written and the review asks for them.  apply = no
+    in Corrections keeps the dataset without it.
+    """
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'group'} <= set(exchanges.columns):
+        return []
+    proposed = []
+
+    def report(column, found, expected, kind, severity, note, row='', fixed=False,
+               proposal='', options=(), activity=None):
+        if kind == input_outputs.KIND_OCCUPATION and proposal:
+            proposed.append((column, expected, proposal, activity))
+    md_elem = input_outputs.master_data().get('elementary', {})
+    for act in input_outputs.activities(sheets):
+        input_outputs.land(act, report, EXCHANGE_PREFIX, md_elem, _land_yield)
+    meta = sheets.get('meta')
+    several = meta is not None and len(meta) > 1
+    findings = []
+    for column, expected, proposal, activity in proposed:
+        where = dataset + (ACTIVITY_SEP + activity if activity and several else '')
+        key = f'{project}||{where}|{column}|{TRANSFORMATION_KIND}'
+        if _fix_rejected(key):
+            continue
+        ok, description = answer_amounts(sheets, column[len(EXCHANGE_PREFIX):], proposal,
+                                         activity or '', input_outputs.KIND_OCCUPATION)
+        if not ok:
+            continue
+        how = proposal.splitlines()[0].partition(' -- ')[2]
+        applied[key] = (f'{description} ({how.rstrip(".")})', dataset)
+        findings.append(Finding(dataset, activity or '', column, 'no land transformation', expected,
+                                TRANSFORMATION_KIND, True, 'WARNING',
+                                'The activity occupied land but had no land transformation. ' + how,
+                                '22 (Checks)', project, proposal))
+    return findings
+
+
+DRIP_COMMENT_KIND = 'irrigation technique named in its comment'
+
+
+def drip_comment(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    A crop the project's irrigation models give a technique of its own
+    (crop_technique in emission_models.json -- ILCIDAF's citrus orchards,
+    olive groves and vineyards are drip-irrigated): the comment of its
+    irrigation says so where it names no technique -- the technique its Water
+    outputs are computed with (input_outputs.water).  apply = no in
+    Corrections keeps the comment as it was.
+    """
+    model = input_outputs.emission_settings(project).get('irrigation') or {}
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'group'} <= set(exchanges.columns) \
+            or not model.get('technique_in_comment'):
+        return []
+    names = exchanges['name'].astype(str).str.strip()
+    meta = sheets.get('meta')
+    first = (str(meta['activityName'].iloc[0]).strip()
+             if meta is not None and not meta.empty and 'activityName' in meta.columns else '')
+    activities = (exchanges['activityName'].map(lambda a: '' if _blank(a) else str(a).strip())
+                  if 'activityName' in exchanges.columns else pd.Series('', index=exchanges.index))
+    irrigation = exchanges.index[names.str.match(r'(?i)irrigation\b')
+                                 & (exchanges['group'].astype(str).str.strip() == 'FromTechnosphere')]
+    findings = []
+    for idx in irrigation:
+        activity = activities[idx] or first
+        comment = exchanges.at[idx, 'comment'] if 'comment' in exchanges.columns else None
+        technique, where = input_outputs.crop_technique(activity, model)
+        if not technique or input_outputs.names_technique(comment):
+            continue
+        key = f'{project}||{dataset}|{EXCHANGE_PREFIX}{names[idx]}|{DRIP_COMMENT_KIND}'
+        if _fix_rejected(key):
+            continue
+        before = '' if _blank(comment) else str(comment).strip()
+        after = ((f'{before.rstrip(". ")}. ' if before else '')
+                 + input_outputs.technique_sentence(technique, where, model))
+        if 'comment' not in exchanges.columns:
+            exchanges['comment'] = None
+        if exchanges['comment'].dtype != object:
+            exchanges['comment'] = exchanges['comment'].astype(object)
+        exchanges.at[idx, 'comment'] = after
+        share = model['efficiency'][technique]
+        applied[key] = (f'{names[idx]!r}: the comment names the irrigation technique, {technique} '
+                        f'irrigation ({where})', dataset)
+        findings.append(Finding(dataset, activity, EXCHANGE_PREFIX + names[idx], before or '(empty)',
+                                after, DRIP_COMMENT_KIND, True, 'WARNING',
+                                f'In this project {where} are {technique}-irrigated: the irrigation '
+                                f'comment says so, and the Water outputs are computed with its '
+                                f'efficiency ({share:g} to air).', '15 (Checks)', project, after))
+    return findings
+
+
+# More than this many times off its factor, an emission points at the input
+# behind it (a fertiliser entered as its mass, not its N), not at the
+# emission: left to the review.
+_NUTRIENT_FIX_LIMIT = 10.0
+_EMISSION_FIGURE_RE = re.compile(r'([A-Z][\w ]*?) ([\d.]+(?:e[+-]?\d+)?) kg', re.I)
+
+
+def nutrient_emissions_from_model(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    The nitrogen and phosphorus emissions as the project's other datasets
+    compute theirs (input_outputs.nutrient_model): a missing one added, one
+    off its factor set to it -- the amounts the review proposes.  Not where a
+    content is still unknown («amount»), nor where an emission is so far off
+    that the input behind it is in doubt.  Only for a project whose emission
+    models (emission_models.json) apply them automatically; elsewhere they
+    stay proposals in the review.  apply = no in Corrections keeps the
+    dataset as it is.
+    """
+    settings = input_outputs.emission_settings(project)
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'group'} <= set(exchanges.columns) \
+            or not (settings.get('nutrients') or {}).get('apply_automatically'):
+        return []
+    kinds = (input_outputs.KIND_NITROGEN, input_outputs.KIND_PHOSPHORUS,
+             input_outputs.KIND_NUTRIENT_MODEL)
+    proposed = []
+
+    def report(column, found, expected, kind, severity, note, row='', fixed=False,
+               proposal='', options=(), activity=None):
+        if kind in kinds and proposal:
+            proposed.append((column, found, expected, kind, note, proposal, activity))
+    input_outputs.check(sheets, report, EXCHANGE_PREFIX, False, frozenset(),
+                        project_nutrient_model(project), settings)
+    meta = sheets.get('meta')
+    several = meta is not None and len(meta) > 1
+    findings = []
+    for column, found, expected, kind, note, proposal, activity in proposed:
+        lines = [l for l in proposal.splitlines() if input_outputs.PLACEHOLDER not in l]
+        if not lines:
+            continue
+        if kind == input_outputs.KIND_NUTRIENT_MODEL:
+            now = {n.strip(): float(v) for n, v in _EMISSION_FIGURE_RE.findall(str(found))}
+            right = {n.strip(): float(v) for n, v in _EMISSION_FIGURE_RE.findall(str(expected))}
+            if any(right.get(n) and not 1 / _NUTRIENT_FIX_LIMIT <= v / right[n] <= _NUTRIENT_FIX_LIMIT
+                   for n, v in now.items()):
+                continue
+        where = dataset + (ACTIVITY_SEP + activity if activity and several else '')
+        key = f'{project}||{where}|{column}|{kind}'
+        if _fix_rejected(key):
+            continue
+        ok, description = answer_amounts(sheets, column[len(EXCHANGE_PREFIX):], '\n'.join(lines),
+                                         activity or '', kind)
+        if not ok:
+            continue
+        applied[key] = (description + " (the project's emission factors)", dataset)
+        findings.append(Finding(dataset, activity or '', column, found, '\n'.join(lines), kind, True,
+                                'WARNING', 'Computed as the other datasets of the project compute '
+                                'theirs. ' + note, '11 (Checks) / 21 (agri)', project, '\n'.join(lines)))
+    return findings
+
+
 def stated_training_form(row) -> str:
     """
     The training form the dataset's prose names, or '' when it names none.
@@ -740,6 +1225,19 @@ AUTO_NAME_KIND = 'activity name set from the dataset'
 _DRY_WORDS = ('rainfed', 'non-irrigated', 'non irrigated')
 
 
+def is_cultivation(row, exchanges=None) -> bool:
+    """True when the activity farms land: it occupies cropland or pasture."""
+    rows = _activity_rows(row, exchanges)
+    if rows is None or 'name' not in rows.columns:
+        return False
+    land = rows[rows['name'].astype(str).str.contains(_OCCUPATION_RE, na=False)]
+    if land.empty:
+        return False
+    amounts = pd.to_numeric(land['amount'], errors='coerce') if 'amount' in land.columns \
+        else pd.Series([1.0])
+    return bool((amounts.fillna(0) > 0).any())
+
+
 def _axis_index(segments, words) -> int | None:
     """The position of the segment that is one of `words`, if any (not the base)."""
     return next((i for i, s in enumerate(segments) if i and s.lower() in words), None)
@@ -762,6 +1260,11 @@ def evidence_name(row, exchanges=None, add_production: bool = True) -> tuple:
     segments, reasons = mechanical_name_repairs(row)
     if not segments:
         return current, [], []
+    # A cultivation names its product, water regime and system; a processing
+    # or market activity ("wheat grain processing, dry milling") does not, so
+    # it only gets the repairs above.
+    if not is_cultivation(row, exchanges):
+        return spec.join_segments(segments), reasons, []
     notes = []
     prose = dataset_prose(row)
 
@@ -1177,13 +1680,38 @@ def propose_text(column: str, row, families: dict, family: str) -> str:
 # ── Economic allocation (allocationComment) ──────────────────────────────────
 # The review skill's template states the allocation factor of the reference
 # product and of each by-product, their prices in €/t, the reference period
-# and two sources.  Factors, prices and period follow from the dataset (factor
-# = amount x price / the sum over all products); the sources do not, so they
-# stay as placeholders a human replaces -- an answer still carrying one is
-# refused rather than written into the dataset.
-ALLOCATION_SOURCE_PLACEHOLDERS = ('«yield source»', '«price source»')
+# and the sources of the yields and of the prices.  Factors, prices and period
+# follow from the dataset (factor = amount x price / the sum over all
+# products), so an empty comment is written outright wherever they can be
+# computed -- in any project, whatever its products.  The sources are the ones
+# the provider names on the facts sheet (yield_source, price_source), else the
+# ones the dataset cites for its products; a dataset citing none gives its own
+# figures, and the comment says they are the data provider's.  The references
+# are then asked for, per dataset, without holding the comment back.
+ALLOCATION_WRITTEN_KIND = 'empty -- allocation comment written'
+ALLOCATION_SOURCES_KIND = 'allocation sources not named'
 _ALLOCATION_PRICE_UNITS = ('eur2005',)
 _STATED_FACTORS_RE = re.compile(r'factor (?:of|is) (\d+(?:\.\d+)?)', re.I)
+# What convert_prices_to_eur2005 appends to a price comment: the original
+# price and the conversion's own sources (ECB, eurostat) -- not where the price
+# comes from.  Its period is the one the price refers to.
+_PRICE_CONVERSION_RE = re.compile(r'\s*Original price:.*$', re.S)
+_PRICE_SPAN_RE = re.compile(r'Original price: \S+ [A-Z]{3} \(((?:19|20)\d\d(?:-(?:19|20)\d\d)?)\)')
+_CURRENCIES = None
+
+
+def _is_currency_citation(reference: str) -> bool:
+    """'USD (2022)', 'EUR (2005)': a price's currency and year, which the
+    citation pattern also reads as an author and a year ('FAO (2020)' is not)."""
+    global _CURRENCIES
+    if _CURRENCIES is None:
+        try:
+            import convert_price_to_eur2005 as price_converter
+            _CURRENCIES = set(price_converter.load_model()['exchange_rates_currency_per_eur'])
+        except (OSError, KeyError, ValueError):
+            _CURRENCIES = set()
+        _CURRENCIES |= {'EUR', 'USD'}
+    return reference.split(' (')[0] in _CURRENCIES
 
 
 def economic_allocation(activity: str, exchanges, properties):
@@ -1245,9 +1773,55 @@ def economic_allocation(activity: str, exchanges, properties):
     return [(g, n, v / total, price_text(n, price_of[n])) for g, n, v in revenue], None
 
 
+def allocation_sources(row, activity: str, exchanges, properties) -> tuple:
+    """
+    (yield source, price source, price years) of an activity's allocation,
+    each '' where nothing names it.  The provider's facts sheet first; then
+    the citations in the comments of the products (for the yields) and of
+    their price properties (for the prices, the conversion text left out);
+    for the yields, last, the data source the facts sheet gives for the whole
+    dataset.  The years are the period the prices state, where they all state
+    the same one.
+    """
+    stated = meta_facts.provided(row)
+    names, yield_cited, price_cited, spans, unstated = set(), [], [], set(), False
+
+    def cite(text, into):
+        for reference in meta_facts.citations(text):
+            if reference not in into and not _is_currency_citation(reference):
+                into.append(reference)
+
+    if exchanges is not None and not exchanges.empty and {'group', 'name'} <= set(exchanges.columns):
+        rows = exchanges[exchanges['group'].isin(_PRODUCT_GROUPS)]
+        if 'activityName' in rows.columns:
+            rows = rows[_text_series(rows['activityName']) == activity]
+        names = {str(n).strip() for n in rows['name']}
+        for comment in rows.get('comment', []):
+            cite('' if _blank(comment) else str(comment), yield_cited)
+    if properties is not None and not properties.empty and \
+            {'name', 'propertyName'} <= set(properties.columns):
+        prices = properties[(_text_series(properties['propertyName']).str.lower() == 'price')
+                            & _text_series(properties['name']).isin(names)]
+        if 'activityName' in prices.columns:
+            prices = prices[_text_series(prices['activityName']) == activity]
+        for comment in prices.get('comment', pd.Series(dtype=object)):
+            text = '' if _blank(comment) else str(comment)
+            span = _PRICE_SPAN_RE.search(text)
+            if span:
+                spans.add(span.group(1))
+            else:
+                unstated = True
+            cite(_PRICE_CONVERSION_RE.sub('', text), price_cited)
+    yield_source = (stated.get('yield_source') or '; '.join(yield_cited)
+                    or stated.get('data_source_reference') or '')
+    price_source = stated.get('price_source') or '; '.join(price_cited)
+    years = next(iter(spans)) if len(spans) == 1 and not unstated else ''
+    return str(yield_source).strip(), str(price_source or '').strip(), years
+
+
 def allocation_comment_text(crop: str, shares: list, start_year, end_year,
-                            yield_source: str = ALLOCATION_SOURCE_PLACEHOLDERS[0],
-                            price_source: str = ALLOCATION_SOURCE_PLACEHOLDERS[1]) -> str:
+                            yield_source: str = '', price_source: str = '',
+                            price_years: str = '') -> str:
     ref = shares[0]
     # The crop where the reference product is named after it ('wheat' for
     # 'wheat grain', as the existing comments write it); otherwise -- an
@@ -1255,10 +1829,40 @@ def allocation_comment_text(crop: str, shares: list, start_year, end_year,
     if not crop or crop.lower() not in ref[1].lower():
         crop = ref[1]
     by_products = [(n, f'{f:.3f}', p) for g, n, f, p in shares[1:]]
-    years = f'{start_year}-{end_year}' if start_year and end_year else '«reference period»'
+    period = (str(start_year) if start_year == end_year else f'{start_year}-{end_year}') \
+        if start_year and end_year else '«reference period»'
     return gen.generate_allocation_comment_multi(
         crop, f'{ref[2]:.3f}', ref[3], by_products,
-        yield_source, years, price_source)
+        yield_source, price_years or period, price_source)
+
+
+_STATED_PRICE_RE = re.compile(r'(\d[\d.,]*)\s*(?:€|eur(?:os?)?)\s*/\s*(?:t|tonne|ton)\b', re.I)
+
+
+def allocation_comment_from_prices(text: str, shares: list) -> str:
+    """The comment with the factors -- and the prices per tonne it quotes --
+    the dataset's price properties give, the rest of it as it is; '' when its
+    figures cannot be placed one to one (a factor per product, in the order
+    the products are listed, reference product first)."""
+    text = str(text)
+
+    def swap(matches, values):
+        out, last = [], 0
+        for match, value in zip(matches, values):
+            out += [text[last:match.start(1)], value(match.group(1))]
+            last = match.end(1)
+        return ''.join(out) + text[last:]
+
+    factors = list(_STATED_FACTORS_RE.finditer(text))
+    if len(factors) != len(shares):
+        return ''
+    decimals = lambda figure: len(figure.split('.')[1]) if '.' in figure else 3
+    text = swap(factors, [lambda figure, f=share[2]: f'{f:.{decimals(figure)}f}' for share in shares])
+    prices = list(_STATED_PRICE_RE.finditer(text))
+    per_tonne = [re.match(r'([\d.]+) €/t$', share[3]) for share in shares]
+    if len(prices) == len(shares) and all(per_tonne):
+        text = swap(prices, [lambda _figure, p=m.group(1): p for m in per_tonne])
+    return text
 
 
 def stated_factors_mismatch(text: str, shares: list) -> str:
@@ -1351,7 +1955,7 @@ def _blank(value) -> bool:
 
 def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                      profile: dict | None = None, project: str = '',
-                     exchanges=None, decisions: dict | None = None,
+                     exchanges=None, settled: dict | None = None,
                      properties=None
                      ) -> tuple[pd.Series, list[Finding], str | None]:
     """
@@ -1359,11 +1963,13 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
 
     Returns (row, findings, new_activity_name).  When apply_fixes is False the
     row comes back untouched and every finding is reported as 'review'.
+    `settled`: {(column, kind): your answer} for this dataset, kept in the
+    project's review workbook (settled_answers).
     """
     row      = row.copy()
     findings: list[Finding] = []
     original = str(row.get('activityName', '') or '')
-    decisions = decisions if decisions is not None else {}
+    settled = settled if settled is not None else {}
     original_cells = row.to_dict()
     # Whether plant protection products are used at all: the locked
     # pesticide-emission sentence is only true of a dataset that uses them.
@@ -1381,14 +1987,17 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                 and column != 'activityName'
                 and spec.canonical_column_text(column, found, pesticides)
                 == spec.canonical_column_text(column, original_cells.get(column), pesticides)):
-            cached = decisions.get(decision_signature(column, kind, found) or '')
-            if cached:
-                value = cached['value']
+            value = settled.get((column, kind))
+            if value is not None:
+                # The cell already reads as you answered (a "keep my text"
+                # included): settled -- nothing to apply, nothing to report.
+                if spec.canonical_column_text(column, value, pesticides) == \
+                        spec.canonical_column_text(column, row.get(column), pesticides):
+                    return
                 _set_cell_value(row, column, value)
                 findings.append(Finding(
                     dataset, original, column, found, value, kind, True, 'WARNING',
-                    f'Remembered decision reused from {cached["first_seen"]} -- '
-                    f'delete it from config/review/{DECISIONS_FILENAME} to ask again. {detail}'.strip(),
+                    f'Set as you answered (kept in the review workbook). {detail}'.strip(),
                     checklist_row, project, value, options))
                 return
         findings.append(Finding(dataset, original, column, found, expected, kind,
@@ -1417,17 +2026,15 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
     name_now = str(row.get('activityName', '') or '')
     add_production = True
     if spec.lacks_production_word(name_now):
-        cached = decisions.get(decision_signature('activityName', PRODUCTION_NAME_KIND,
-                                                  name_now) or '')
-        if cached and spec.same_activity_name(cached['value'], name_now):
+        answered = settled.get(('activityName', PRODUCTION_NAME_KIND))
+        if answered and spec.same_activity_name(answered, name_now):
             add_production = False                   # answered: not a production
-        elif cached and apply_fixes:
-            new = spec.join_segments(spec.canonical_segments(cached['value']))
+        elif answered and apply_fixes:
+            new = spec.join_segments(spec.canonical_segments(answered))
             findings.append(Finding(
                 dataset, original, 'activityName', name_now, new, PRODUCTION_NAME_KIND,
-                True, 'WARNING',
-                f'Remembered decision reused from {cached["first_seen"]} -- delete it '
-                f'from config/review/{DECISIONS_FILENAME} to ask again.', '', project, new))
+                True, 'WARNING', 'Set as you answered (kept in the review workbook).',
+                '', project, new))
             row['activityName'] = new
             renamed_to = new
             name_now = new
@@ -1541,11 +2148,24 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             rebuild.append((end_col, end_text,
                             'same text as the other included-activities field'
                             if duplicated else 'empty -- built from the exchanges'))
-        elif not re.match(r'\s*This activity ends?\b', end, re.IGNORECASE):
-            # The dataset's own end text is kept -- it says what is left out --
-            # behind the standard opening the field must start with.
-            rebuild.append((end_col, build_included_end(row, exchanges, facts, keep=end),
-                            'includedActivitiesEnd opening not standard'))
+        else:
+            # The dataset's own end sentence ("the activity ends with soybean
+            # harvest") gets the standard opening -- once: a built opening an
+            # earlier run put in front of it is taken out again.  Only a text
+            # with no end sentence of its own is put behind a built opening.
+            standard = bool(re.match(r'\s*This activity ends?\b', end))
+            own_end = ''
+            if not standard or spec.end_sentence_count(end) > 1:
+                built_opening = (spec.split_sentences(build_included_end(row, exchanges, facts))
+                                 or [''])[0]
+                own_end = spec.included_end_reformat(end, built_opening)
+            if own_end and own_end != end:
+                rebuild.append((end_col, own_end, 'includedActivitiesEnd opening not standard'))
+            elif not own_end and not standard:
+                # The dataset's own end text is kept -- it says what is left
+                # out -- behind the standard opening the field must start with.
+                rebuild.append((end_col, build_included_end(row, exchanges, facts, keep=end),
+                                'includedActivitiesEnd opening not standard'))
         for column, built, kind in rebuild:
             was = row[column]
             note(column, '(empty)' if _blank(was) else was, built, kind, apply_fixes,
@@ -1586,19 +2206,28 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
         if _blank(found):
             if column == 'allocationComment':
                 # Only an activity whose by-products carry a price has an
-                # economic allocation to state (review skill template).
+                # economic allocation to state (review skill template).  Its
+                # figures are the dataset's own, so it is written outright;
+                # sources it does not name are asked for in step 7.
                 shares, reason = economic_allocation(original, exchanges, properties)
                 if shares:
+                    yield_source, price_source, price_years = allocation_sources(
+                        row, original, exchanges, properties)
                     text = allocation_comment_text(
                         name_facts(row, families).get('crop'), shares,
-                        _year(row.get('startDate')), _year(row.get('endDate')))
-                    note(column, '(empty)', text,
-                         'empty -- allocation stated, sources needed', False,
-                         'ACCEPTABLE_FOR_NOW',
-                         'Factors, prices (EUR2005 -> €/t) and the reference period '
-                         'are computed from this dataset. The two sources are not '
-                         'in it: replace ' + ' and '.join(ALLOCATION_SOURCE_PLACEHOLDERS)
-                         + ' with the real references.', '42 (Checks)', text)
+                        _year(row.get('startDate')), _year(row.get('endDate')),
+                        yield_source, price_source, price_years)
+                    write = apply_fixes and '«' not in text      # no period: nothing to quote
+                    note(column, '(empty)', text, ALLOCATION_WRITTEN_KIND, write,
+                         'WARNING' if write else 'ACCEPTABLE_FOR_NOW',
+                         'Factors, prices (EUR2005 -> €/t) and the reference period are '
+                         'computed from the amounts and price properties of this dataset\'s '
+                         'products.' + ('' if '«' not in text else
+                                        ' The dataset has no period: replace «reference period» '
+                                        'with the years the prices refer to.'),
+                         '42 (Checks)', text)
+                    if write:
+                        _set_cell_value(row, column, text)
                 elif reason:
                     note(column, '(empty)', '(an allocation comment)',
                          'empty -- allocation cannot be stated yet', False,
@@ -1636,25 +2265,41 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             _, yield_status, yield_detail = spec.apply_yield_format(tidy_text(found))
             if yield_status == 'missing':
                 # The figure is not invented -- but it need not be asked for
-                # either when the inventory states it.  Land transformation
-                # is the area per unit of product, so a hectare over that
-                # area IS the yield; the line is then added outright.
+                # when the dataset states it elsewhere: the occupation's
+                # comment computing it from the yield ("10000 m2 / 1800 kg")
+                # gives the line outright.  The occupation's AMOUNT does not:
+                # the occupation follows the yield, not the other way round,
+                # and read as one year it misses a crop of four months by
+                # three times -- so what it gives is only proposed.
+                rows = _activity_rows(row, exchanges)
+                occupation = (rows[rows['name'].astype(str).str.contains(_OCCUPATION_RE, na=False)]
+                              if rows is not None and 'name' in rows.columns else None)
+                written = next((y for y, _p in map(occupation_comment_yield,
+                                                   occupation.get('comment', []))
+                                if y), None) if occupation is not None else None
                 derived = derive_yield(row, exchanges)
-                if derived is not None:
-                    added = spec.set_yield_line(tidy_text(found), derived)
+                if written:
+                    added = spec.set_yield_line(tidy_text(found), written)
                     note(column, yield_detail or '(no yield line)',
-                         spec.format_yield(derived), 'yield line added',
+                         spec.format_yield(written), 'yield line added',
                          apply_fixes, 'WARNING' if apply_fixes else 'BLOCKING',
-                         f'No yield line; {spec.format_yield(derived)} kg/ha follows '
-                         f'from the land occupation exchange '
-                         f'(1 ha / {10000.0 / derived:.6g} m2*year per kg), so the '
-                         f'locked line is added.',
-                         '28-34 (Checks) / 3 (agri)',
-                         proposal=added)
+                         f'No yield line; the land occupation\'s comment computes it from a '
+                         f'yield of {spec.format_yield(written)} kg/ha, so the locked line is '
+                         f'added.', '28-34 (Checks) / 3 (agri)', proposal=added)
                     if apply_fixes:
                         _set_cell_value(row, column, added)
                         found = added
                         tidied = spec.canonical_column_text(column, added, pesticides)
+                elif derived is not None:
+                    note(column, yield_detail or '(no yield line)',
+                         spec.format_yield(derived), 'yield line missing', False, 'BLOCKING',
+                         f'The yield is stated nowhere in the dataset. The land occupation gives '
+                         f'{spec.format_yield(derived)} kg/ha if it covers one year '
+                         f'(1 ha / {10000.0 / derived:.6g} m2*year per kg) -- but the occupation '
+                         f'is computed from the yield, not the yield from it: confirm the yield '
+                         f'(and how long the crop occupies the land), and the occupation is set '
+                         f'from it.', '28-34 (Checks) / 3 (agri)',
+                         proposal=spec.set_yield_line(tidy_text(found), derived))
                 else:
                     note(column, yield_detail or '(no yield line)',
                          spec.YIELD_TEMPLATE.format(value='26299.94'),
@@ -1806,19 +2451,38 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
     # 7. allocation factors stated vs computed -------------------------------
     # The review skill: the factor an allocationComment states must be the one
     # the dataset's own prices and amounts give.  Which side is wrong (the
-    # prose or the prices) is not knowable here, so a mismatch is reported,
-    # never rewritten.
+    # prose or the prices) is not knowable here, so a mismatch is never
+    # rewritten -- but the comment as the price properties make it (their
+    # factors, their prices) is proposed: the allocation ecoinvent computes is
+    # the properties'.
     stated = row.get('allocationComment') if 'allocationComment' in row.index else None
     if not _blank(stated):
         shares, _reason = economic_allocation(original, exchanges, properties)
+        # A comment that gives the data provider as the source of the yields
+        # or prices -- the one step 6 writes when the dataset cites none --
+        # keeps asking for the references until they are in it, or you answer
+        # that the figures are the provider's own.
+        if shares and gen.PROVIDER_REPORTED in str(stated):
+            note('allocationComment', stated, 'the sources of the yields and prices',
+                 ALLOCATION_SOURCES_KIND, False, 'ACCEPTABLE_FOR_NOW',
+                 'The dataset cites no source for the yields or prices its allocation is '
+                 'computed from, so the comment gives the data provider as their source.',
+                 '42 (Checks)', str(stated))
         mismatch = stated_factors_mismatch(stated, shares) if shares else ''
         if mismatch:
+            proposal = allocation_comment_from_prices(stated, shares)
             note('allocationComment', stated,
                  ', '.join(f'{n} {f:.3f}' for _, n, f, _ in shares),
                  'stated allocation factor differs from the computed one', False,
                  'ACCEPTABLE_FOR_NOW',
-                 f'The comment {mismatch}. Correct the comment, or the price '
-                 f'properties if they are the wrong side.', '42 (Checks)')
+                 f'The comment {mismatch}. '
+                 + (f'Proposed: the comment with the factors and prices of the dataset\'s price '
+                    f'properties ({", ".join(f"{n} {p}" for _, n, _, p in shares)}, EUR2005), '
+                    f'which the allocation is computed from. If the comment\'s prices are the '
+                    f'right ones, correct the price properties instead and keep the comment.'
+                    if proposal else
+                    'Correct the comment, or the price properties if they are the wrong side.'),
+                 '42 (Checks)', proposal)
 
     # 8. the fields against each other --------------------------------------
     meta_facts.record(dataset, row, exchanges)
@@ -1828,10 +2492,23 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
 
     # ── The uniform nomenclature / metadata / contamination checks ───────────
     # Ported from the .spold review skill; these run on EVERY dataset so the
-    # two categories can never be silently skipped.  They only ever report --
-    # nothing here is auto-fixed, because each is a judgement call.
+    # two categories can never be silently skipped.  They report -- except
+    # another crop's name left in a field by a template copied from a sibling
+    # dataset, which is replaced by this dataset's own crop (see below).
     own_crop = name_facts(row, families).get('crop')
-    for hotspot in checks.check_meta_row(row):
+    hotspots = list(checks.check_meta_row(row))
+    # Every foreign crop name of each field, to be replaced together, longest
+    # first: "durum wheat" is reported as "durum wheat" and as "wheat", and
+    # swapping "wheat" first would leave "durum clementine".
+    foreign: dict = {}
+    for hotspot in hotspots:
+        if hotspot['issue'].startswith('Cross-contamination'):
+            column = checks.META_FIELD_MAP.get(hotspot['exchange_name'], hotspot['exchange_name'])
+            crop = checks.contaminating_crop(hotspot)
+            if crop:
+                foreign.setdefault(column, set()).add(crop)
+    contamination_fixed: dict = {}                # column -> the crops replaced in it
+    for hotspot in hotspots:
         # The yield is handled above, where it is also corrected, so drop the
         # checks module's own yield findings rather than reporting the same
         # thing twice.  Matched on the issue STARTING with "Yield": a
@@ -1894,8 +2571,39 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             meta_column = checks.META_FIELD_MAP.get(hotspot_column, hotspot_column)
             wrong_crop = checks.contaminating_crop(hotspot)
             if wrong_crop and meta_column in row.index:
-                suggestion = spec.replace_crop_word(row[meta_column],
-                                                    wrong_crop, own_crop)
+                if meta_column not in contamination_fixed:
+                    # The field's foreign crops, longest first: each replaced
+                    # by this dataset's own crop, unless it may be meant
+                    # there (a previous crop, a comparison, lime the soil
+                    # improver) -- that one stays a proposal.
+                    text = str(row[meta_column])
+                    fixed, kept = text, []
+                    for crop in sorted(foreign.get(meta_column, {wrong_crop}), key=len, reverse=True):
+                        if spec.crop_mention_is_legitimate(fixed, crop):
+                            kept.append(crop)
+                        else:
+                            fixed = spec.replace_crop_word(fixed, crop, own_crop)
+                    # Never "soybean, or soybean": a list the own crop would
+                    # appear in twice was a list of other crops, meant there.
+                    if spec.lists_crop_twice(fixed, own_crop) and not spec.lists_crop_twice(text, own_crop):
+                        fixed, kept = text, list(foreign.get(meta_column, {wrong_crop}))
+                    done = [c for c in foreign.get(meta_column, {wrong_crop}) if c not in kept]
+                    contamination_fixed[meta_column] = done
+                    if fixed != text:
+                        note(meta_column, text, fixed, "another crop's name replaced by the own crop",
+                             apply_fixes, 'WARNING' if apply_fixes else 'BLOCKING',
+                             f'{", ".join(repr(c) for c in sorted(done, key=len, reverse=True))} '
+                             f'replaced by {own_crop!r}: a text copied from another dataset '
+                             f'and not adapted. Set apply = no in Corrections to keep the text.',
+                             hotspot.get('checklist_row', ''), fixed)
+                        if apply_fixes:
+                            _set_cell_value(row, meta_column, fixed)
+                if wrong_crop in contamination_fixed[meta_column]:
+                    continue                  # replaced above, with the others of its field
+                if spec.is_rotation_partner(str(row[meta_column]), wrong_crop):
+                    continue                  # a crop of the rotation: meant there, nothing to report
+                # may be meant there: proposed, for you to decide
+                suggestion = spec.replace_crop_word(row[meta_column], wrong_crop, own_crop)
                 if suggestion != str(row[meta_column]):
                     proposal = suggestion
                     hotspot_column = meta_column
@@ -1927,7 +2635,7 @@ def meta_output_dir(project: str, create: bool = True) -> str:
     """
     Where the model's own outputs go: the project's own folder, output/<project>/,
     beside its datasets -- the review workbook and its verdict.  With no
-    project, output/ itself, where the decisions shared by every project live.
+    project, output/ itself.
     """
     path = os.path.join(META_OUTPUT_DIR, project) if project else META_OUTPUT_DIR
     if create:
@@ -2044,37 +2752,13 @@ def revert_unapproved(original: dict, corrected: dict, corrections: list,
 # Findings a human has to resolve.  Everything else the model repairs itself.
 NEEDS_HUMAN = ('BLOCKING', 'ACCEPTABLE_FOR_NOW')
 
-# ── Remembered decisions ─────────────────────────────────────────────────────
-# One project can hold hundreds of datasets that repeat the exact same
-# judgement call -- the same mis-typed flow name, the same off-template
-# sentence copied into several activities. Answering it once here and reusing
-# the answer everywhere it recurs is both less work and MORE consistent than
-# a human re-deciding it dataset by dataset, which can drift. Project-
-# independent by design: the same wrong flow name means the same fix
-# regardless of which project's dataset carries it.
-DECISIONS_FILENAME = 'meta_model_decisions.json'
-
-_PLACEHOLDER_RE = re.compile(r'^\(.*\)$')
-
-
-def is_cacheable_value(found) -> bool:
-    """
-    Whether `found` is real, dataset-specific content worth remembering, as
-    opposed to a generic placeholder such as "(empty)" or "(no yield line)".
-    Two datasets can show the same placeholder while needing entirely
-    different values (two different missing yields), so a placeholder is
-    never a safe reuse key -- only literal, repeated content is.
-    """
-    text = str(found or '').strip()
-    return bool(text) and not _PLACEHOLDER_RE.match(text)
-
-
-# Only issues whose right answer depends on the flagged value ALONE are ever
-# reused.  A yield, a date or a period answer depends on other cells of the
-# dataset -- two datasets can carry the same unfilled "Yield: [VALORE] kg/ha"
-# and need different figures -- so reusing one would copy dataset A's number
-# into dataset B.  An undeclared custom flow is not fixed by renaming it,
-# which is what a reused exchange-name answer does.
+# ── Answers that last ────────────────────────────────────────────────────────
+# Your answer to one of these is written into the dataset when it is applied,
+# and kept per dataset in the project's review workbook (its _answers sheet)
+# so that a full run -- which starts each dataset afresh from its input --
+# applies it again, and a "keep my text" is not asked again.  Only issues
+# whose right answer depends on the flagged value alone; a yield, a date or a
+# period answer depends on other cells of the dataset.
 REUSABLE_KINDS = frozenset({
     'exchange name is not an ecoinvent elementary flow',
     'exchange name differs from the master data in case',
@@ -2089,65 +2773,43 @@ REUSABLE_KINDS = frozenset({
     'product name entered as a resource',
     'does not match the house wording',
     'includedActivitiesStart opening not standard',
+    # The allocation comment with its references -- or "yes", the figures are
+    # the provider's own: written again over the one built from the dataset.
+    ALLOCATION_SOURCES_KIND,
     # Keyed on the whole name: the same name gets the same answer, including
     # "keep" for an activity that is not a production.
     PRODUCTION_NAME_KIND,
+    # A comment's correction, "old -> new" in that cell (comment_checks), or
+    # "keep": made again on every run, done once the old text is gone.
+    *comment_checks.ANSWER_KINDS,
 })
 
 
-def decision_signature(column: str, kind: str, found) -> str | None:
-    """
-    A key identifying one recurring issue across datasets, or None when the
-    issue is not safe to reuse (see REUSABLE_KINDS and is_cacheable_value).
-    """
-    if kind not in REUSABLE_KINDS or not is_cacheable_value(found):
-        return None
-    return f'{column}||{kind}||{str(found).strip()}'
+def settled_answers(answers: dict, project: str, dataset: str) -> dict:
+    """{(column, kind): answer} of one dataset, from the answers being applied
+    (the review workbook's, and those just typed)."""
+    settled = {}
+    for key, value in (answers or {}).items():
+        key_project, _, after = str(key).partition('||')
+        key_dataset, _, rest = after.partition('|')
+        if key_project != project or split_key_dataset(key_dataset)[0] != dataset:
+            continue
+        column, kind = split_key_rest(rest)
+        if kind in REUSABLE_KINDS and not _blank(value):
+            settled[(column, kind)] = str(value).strip()
+    return settled
 
 
-def decisions_path() -> str:
-    # config/review/: team knowledge shared by every project, kept with the
-    # other reference files rather than among the outputs.
-    from config_new_datasets import DECISIONS_FILE
-    return DECISIONS_FILE
-
-
-def load_decisions() -> dict:
-    """Every remembered decision, keyed by decision_signature()."""
-    path = decisions_path()
-    if not os.path.isfile(path):
-        return {}
-    try:
-        with open(path, encoding='utf-8') as fh:
-            return json.load(fh)
-    except Exception:
-        return {}
-
-
-def remember_decision(column: str, kind: str, found, value: str,
-                      project: str, dataset: str) -> None:
-    """
-    Save one human answer so every OTHER dataset with the exact same issue
-    reuses it automatically instead of asking again. Does nothing for a
-    finding decision_signature() refuses to cache.
-    """
-    signature = decision_signature(column, kind, found)
-    value = str(value or '').strip()
-    if not signature or not value:
-        return
-    decisions = load_decisions()
-    decisions[signature] = {
-        'value':      value,
-        'column':     column,
-        'kind':       kind,
-        'found':      str(found),
-        'first_seen': f'{project}/{dataset}',
-        'when':       datetime.now().isoformat(timespec='seconds'),
-    }
-    path = decisions_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as fh:
-        json.dump(decisions, fh, indent=2, sort_keys=True, ensure_ascii=False)
+def _sheets_fingerprint(sheets: dict) -> tuple:
+    """What an answer can change -- the meta, exchanges and properties -- as
+    one comparable value, to tell an answer that changed the dataset from one
+    it already reads as."""
+    out = []
+    for name in ('meta', 'exchanges', 'properties'):
+        frame = sheets.get(name)
+        out.append(None if frame is None else
+                   (frame.shape, int(pd.util.hash_pandas_object(frame.astype(str), index=False).sum())))
+    return tuple(out)
 
 # ── Minor tidy-ups: accepted, not reported ───────────────────────────────────
 # Whitespace and a missing final stop carry no meaning and there is nothing to
@@ -2240,6 +2902,71 @@ def merge_text_answer(meta_before, meta_now, column: str, activity: str, value):
     return merge_text_edit(original, value, current)
 
 
+# ── Answers for a whole project, filled in per dataset ──────────────────────
+# One answer can serve every dataset of a project and still say the right
+# thing in each: "This activity starts with soil preparation for the {crop}."
+# reads "... for the chickpea." in one dataset and "... for the lentil." in the
+# next.  The placeholders are filled when the answer is applied, from the
+# dataset it is applied to.
+
+PLACEHOLDERS = ('activity', 'crop', 'product', 'geography', 'start_year', 'end_year',
+                'yield', 'production_system', 'water_regime')
+_PLACEHOLDER_RE = re.compile(r'\{([a-z_]+)\}')
+
+
+def answer_placeholders(row, exchanges=None) -> dict:
+    """{placeholder: value} of one activity -- what {crop}, {yield}, ... become."""
+    activity = str(row.get('activityName') or '').strip()
+    facts = name_facts(row)
+    segments = [s.lower() for s in spec.canonical_segments(activity)]
+    systems = spec.AXIS_VOCABULARIES['production_system']
+    stated = spec.find_yield(row.get('generalComment'))
+    yield_value = (spec.format_yield(stated.group('value')) if stated
+                   else spec.format_yield(derive_yield(row, exchanges)) or '')
+    water = next((s for s in segments[1:] if s in ('irrigated',) + _DRY_WORDS), '')
+    return {
+        'activity': activity,
+        'crop': facts.get('crop') or '',
+        'product': reference_product_of(exchanges, activity) or '',
+        'geography': str(row.get('geography') or '').strip(),
+        'start_year': str(_year(row.get('startDate')) or ''),
+        'end_year': str(_year(row.get('endDate')) or ''),
+        'yield': yield_value or '',
+        'production_system': next((s for s in segments[1:] if s in systems), '')
+                             or spec.dominant_axis_value(dataset_prose(row), 'production_system'),
+        'water_regime': water or ('irrigated' if has_irrigation_exchange(row, exchanges)
+                                  else 'rainfed'),
+    }
+
+
+def fill_placeholders(value, values: dict) -> tuple:
+    """(text with every {placeholder} filled, [placeholders it could not fill])."""
+    if not isinstance(value, str) or '{' not in value:
+        return value, []
+    missing = []
+
+    def one(match):
+        name = match.group(1)
+        if values.get(name):
+            return str(values[name])
+        missing.append(name)
+        return match.group(0)
+
+    return _PLACEHOLDER_RE.sub(one, value), missing
+
+
+def _answer_row(sheets: dict, activity: str):
+    """The meta row an answer for `activity` is applied to (the first, failing that)."""
+    meta = sheets.get('meta')
+    if meta is None or meta.empty:
+        return None
+    if activity and 'activityName' in meta.columns:
+        rows = meta[meta['activityName'].astype(str).str.strip() == activity]
+        if not rows.empty:
+            return rows.iloc[0]
+    return meta.iloc[0]
+
+
 def split_key_dataset(part: str) -> tuple:
     """(dataset, activity) from the dataset part of a key; the activity is ''
     in a key written before keys named it (the first activity is meant)."""
@@ -2255,9 +2982,17 @@ def how_to_fix(finding) -> str:
     if finding.proposal and '«' in str(finding.proposal):
         return ('Copy proposed_fix into your_fix and replace each «…» placeholder '
                 'with the real value. An answer still carrying one is not applied.')
+    if finding.kind == ALLOCATION_SOURCES_KIND:
+        return (f'Copy proposed_fix into your_fix and replace "{gen.PROVIDER_REPORTED}" with '
+                f'the reference, e.g. reported in "FAOSTAT (2023)" -- or type yes if the yields '
+                f'and prices are the data provider\'s own.')
     if finding.proposal:
         return ('A correction is proposed in proposed_fix -- type yes to take it, '
                 'or type your own text to use that instead.')
+    if finding.kind in input_outputs.ANSWER_KINDS:
+        return ('Type the missing outputs, one "Name (compartment / subcompartment) = amount '
+                'unit" per line (e.g. Water (air / non-urban air or from high stacks) = 0.036 '
+                'm3) -- each is added to the activity, or set where it is already.')
     column = finding.column
     if finding.kind == 'price missing':
         return ('Type the price per unit of the product: a number in EUR2005 (0.63), or with '
@@ -2365,7 +3100,98 @@ def _first_text(frame, column) -> str:
 
 
 # Findings answered with a property VALUE (skill_checks), not a flow name.
-PROPERTY_ANSWER_KINDS = ('price missing', 'mandatory properties missing')
+PROPERTY_ANSWER_KINDS = ('price missing', 'mandatory properties missing',
+                         'property equations do not hold', 'property deviates from Master Data')
+# Findings answered with exchange AMOUNTS: a number for the flow the finding
+# names, or one "Name (compartment / subcompartment) = amount unit" per line
+# -- the correct values the finding reports, carried by its proposed fix.
+import input_outputs                                         # noqa: E402
+COMMENT_AMOUNT_KIND = 'amount contradicts its comment'
+AMOUNT_ANSWER_KINDS = (COMMENT_AMOUNT_KIND,) + input_outputs.ANSWER_KINDS
+UNIT_ANSWER_KIND = 'unit differs from Master Data'
+
+# ── Decisions the review adds ────────────────────────────────────────────────
+# A decision no check raises -- one a reviewer takes from the provider's report,
+# say -- is kept in the review workbook (review_workbook._decisions) and comes
+# back as a finding, an Action_list row like any other.  Its column says where
+# its answer goes: "decision <route>: <target>".
+#   record      nothing in the dataset changes: the decision is logged, and an
+#               edit it calls for is made by hand
+#   amounts     exchange amounts, as for an input's outputs: "Name (compartment /
+#               subcompartment) = amount unit" per line, or a bare number for
+#               the target flow
+#   properties  the target product's properties: "dry mass = 0.12; ..."
+#   meta        the target meta column (activityName renamed everywhere)
+#   rename      the target flow renamed to the answer
+DECISION_PREFIX = 'decision '
+DECISION_ROUTES = ('record', 'amounts', 'properties', 'meta', 'rename')
+# Answers that settle a decision without changing the dataset, whatever its
+# route: keep it as it is, or send the point to the data provider (it then
+# stays open, in the message to the provider, until their answer is typed).
+DECISION_KEEP = 'keep as entered'
+DECISION_TO_PROVIDER = 'ask the data provider'
+
+
+def decision_route(column) -> tuple | None:
+    """(route, target) of a decision's column, or None for any other finding."""
+    text = str(column or '')
+    if not text.startswith(DECISION_PREFIX):
+        return None
+    route, colon, target = text[len(DECISION_PREFIX):].partition(':')
+    route = route.strip()
+    return (route, target.strip()) if colon and route in DECISION_ROUTES else None
+
+
+def _apply_decision(sheets: dict, route: str, target: str, value, activity: str) -> tuple:
+    """A decision's answer, applied the way its route says."""
+    answer = str(value).strip()
+    if answer.lower() == DECISION_TO_PROVIDER:
+        return True, 'sent to the data provider'
+    if answer.lower() == DECISION_KEEP or route == 'record':
+        return True, f'decided: {answer}'
+    if route == 'amounts':
+        return answer_amounts(sheets, target, answer, activity, COMMENT_AMOUNT_KIND)
+    if route == 'properties':
+        return answer_properties(sheets, target, 'mandatory properties missing', answer)
+    if route == 'meta':
+        return apply_fix(sheets, target, '', answer, activity)
+    # rename: the flow's rows, wherever they are, under the answer's name
+    return apply_fix(sheets, EXCHANGE_PREFIX + target, '', answer, activity)
+
+
+def answer_lasts(key: str) -> bool:
+    """
+    Whether an answer is kept in the review workbook and applied again on
+    every run: one that sets the dataset's own values -- amounts, properties,
+    a unit, a yield -- or settles a name, a placement or a text (REUSABLE_KINDS,
+    a "keep" included).  A full run starts each dataset afresh from its input:
+    once applied, the answer left the review with its row, and the next run
+    asked the question again.  An answer the dataset already reads as is not
+    applied again (process_dataset).
+    """
+    _project, _, after = str(key).partition('||')
+    _dataset, _, rest = after.partition('|')
+    column, kind = split_key_rest(rest)
+    route = decision_route(column)
+    if route:
+        # A decision that sets the dataset's own values is applied again on
+        # every run, as a check's answer is; a recorded one only once.
+        return route[0] != 'record'
+    return (kind in AMOUNT_ANSWER_KINDS or kind in PROPERTY_ANSWER_KINDS
+            or kind == UNIT_ANSWER_KIND or 'yield' in kind.lower()
+            or kind in REUSABLE_KINDS)
+
+
+_AMOUNT_RE = r'[-+]?\d[\d.,]*(?:[eE][-+]?\d+)?'
+_AMOUNT_TAIL = (r'\s*=\s*(?P<amount>' + _AMOUNT_RE + r')\s*(?P<unit>[^\s\-][^\s]*)?'
+                r'\s*(?:--\s*(?P<comment>.*))?$')
+# An emission or resource: "Water (air / non-urban air or from high stacks) = 0.036 m3"
+_AMOUNT_LINE_RE = re.compile(
+    r'^\s*(?P<name>.+?)\s*\((?P<compartment>[^()/]*?)\s*/\s*(?P<subcompartment>[^()]*?)\)'
+    + _AMOUNT_TAIL)
+# A bought input, which has no compartment: "packaging, for fertilisers = 0.001 kg"
+_INPUT_LINE_RE = re.compile(r'^\s*(?P<name>[^=()]+?)' + _AMOUNT_TAIL)
+_BARE_AMOUNT_RE = re.compile(r'^\s*(?P<amount>' + _AMOUNT_RE + r')\s*(?P<unit>\S+)?\s*$')
 # The unit each mandatory property is given in when the answer names none.
 PROPERTY_UNITS = {'wet mass': 'kg', 'dry mass': 'kg', 'water in wet mass': 'kg',
                   'water content': 'dimensionless', 'carbon content, fossil': 'dimensionless',
@@ -2379,9 +3205,18 @@ def set_property(sheets: dict, flow: str, prop: str, amount: float, unit: str,
                  comment: str) -> int:
     """Give every exchange row of `flow` the property: the existing row's
     value replaced, or a row added.  Returns the rows written."""
+    return set_properties(sheets, [(flow, prop, amount, unit, comment)])
+
+
+def set_properties(sheets: dict, items) -> int:
+    """set_property for many (flow, property, amount, unit, comment) at once,
+    with exactly its result taken one after the other -- the same rows
+    replaced, the same rows added in the same order -- found through lookup
+    tables built once, not by searching the whole sheet for every property
+    (a dataset fresh from its input gets hundreds).  Returns the rows written."""
     from config_new_datasets import PROPERTIES_COLS
     exchanges = sheets.get('exchanges')
-    if exchanges is None or exchanges.empty:
+    if exchanges is None or exchanges.empty or not items:
         return 0
     properties = sheets.get('properties')
     if properties is None or properties.empty:
@@ -2389,25 +3224,59 @@ def set_property(sheets: dict, flow: str, prop: str, amount: float, unit: str,
     for column in ('amount', 'unitName', 'comment'):
         if column in properties.columns and properties[column].dtype != object:
             properties[column] = properties[column].astype(object)
-    written, added = 0, []
-    owners = exchanges[exchanges['name'].astype(str).str.strip() == flow]
-    for _, row in owners.drop_duplicates(subset=[c for c in ('activityName', 'group')
-                                                 if c in owners.columns]).iterrows():
-        same = ((_text_series(properties['name']) == flow)
-                & (_text_series(properties['propertyName']).str.lower() == prop)
-                & (_text_series(properties['group']) == _first_text(owners.loc[[row.name]], 'group')))
-        if same.any():
-            properties.loc[same, ['amount', 'unitName', 'comment']] = [amount, unit, comment]
-        else:
-            new = {c: None for c in PROPERTIES_COLS}
-            new.update({c: row.get(c) for c in ('activityName', 'geography', 'group', 'name',
-                                                 'compartment', 'subcompartment',
-                                                 'activityLink_activityName',
-                                                 'activityLink_geography')})
-            new.update({'propertyName': prop, 'amount': amount, 'unitName': unit,
-                        'comment': comment})
-            added.append(new)
-        written += 1
+    # The rows of each (name, property, group) -- what set_property's mask
+    # selects; replacing a value never changes these three.
+    existing: dict = {}
+    for label, key in zip(properties.index, zip(_text_series(properties['name']),
+                                                 _text_series(properties['propertyName']).str.lower(),
+                                                 _text_series(properties['group']))):
+        existing.setdefault(key, []).append(label)
+    exchange_names = exchanges['name'].astype(str).str.strip()
+    subset = [c for c in ('activityName', 'group') if c in exchanges.columns]
+    owners_of: dict = {}                 # flow -> its exchange rows, one per activity and group
+    text = lambda v: '' if v is None or pd.isna(v) else str(v).strip()       # noqa: E731
+    replaced: dict = {}                  # row label -> (amount, unit, comment), the last one
+    added, added_at = [], {}             # new rows, and (name, property, group) -> [(item, row)]
+    written = 0
+    for number, (flow, prop, amount, unit, comment) in enumerate(items):
+        if flow not in owners_of:
+            owners = exchanges[exchange_names == flow]
+            owners_of[flow] = list(owners.drop_duplicates(subset=subset).iterrows())
+        for _label, row in owners_of[flow]:
+            group = '' if _blank(row.get('group')) else str(row.get('group')).strip()
+            labels = existing.get((flow, prop, group))
+            # rows added for an EARLIER item count as existing; the ones this
+            # item adds (one per activity of the flow) do not match each other
+            earlier = [r for n, r in added_at.get((flow, prop, group), ()) if n < number]
+            if labels:
+                for label in labels:
+                    # The same value again (an answer applied on every run):
+                    # the comment written since -- how the value was
+                    # obtained -- stays.
+                    same = (pd.to_numeric(properties.at[label, 'amount'], errors='coerce') == amount
+                            and text(properties.at[label, 'unitName']) == text(unit)
+                            and text(properties.at[label, 'comment']))
+                    replaced[label] = (amount, unit,
+                                       properties.at[label, 'comment'] if same else comment)
+            elif earlier:
+                for r in earlier:
+                    r.update({'amount': amount, 'unitName': unit, 'comment': comment})
+            else:
+                new = {c: None for c in PROPERTIES_COLS}
+                new.update({c: row.get(c) for c in ('activityName', 'geography', 'group', 'name',
+                                                     'compartment', 'subcompartment',
+                                                     'activityLink_activityName',
+                                                     'activityLink_geography')})
+                new.update({'propertyName': prop, 'amount': amount, 'unitName': unit,
+                            'comment': comment})
+                added.append(new)
+                added_at.setdefault((text(new['name']), text(prop).lower(), text(new['group'])),
+                                    []).append((number, new))
+            written += 1
+    if replaced:
+        labels = list(replaced)
+        for position, column in enumerate(('amount', 'unitName', 'comment')):
+            properties.loc[labels, column] = [replaced[label][position] for label in labels]
     sheets['properties'] = (pd.concat([properties, pd.DataFrame(added)], ignore_index=True)
                             if added else properties)
     return written
@@ -2428,19 +3297,195 @@ def answer_properties(sheets: dict, flow: str, kind: str, value) -> tuple:
         return (rows > 0, f'price of {flow!r} set to {amount:g} {unit}' if rows
                 else f'no exchange is named {flow!r} any more')
     pairs = [p for p in re.split(r'[;\n]', text) if p.strip()]
+    # Any property Master Data defines for the flow can be set back to its
+    # value; otherwise only the six mandatory ones.
+    import skill_checks
+    md = (skill_checks.master_data().get('properties', {}).get(flow) or {}) \
+        if kind == 'property deviates from Master Data' else {}
     parsed = []
     for pair in pairs:
-        match = _PROPERTY_PAIR_RE.match(pair.lower())
-        prop = match.group(1).strip() if match else ''
-        if not match or prop not in PROPERTY_UNITS:
+        # Case-blind, but the unit read as typed ('MJ', 'EUR2005').
+        match = re.match(_PROPERTY_PAIR_RE.pattern, pair.strip(), re.I)
+        prop = match.group(1).strip().lower() if match else ''
+        if not match or (prop not in PROPERTY_UNITS and prop not in md):
             return False, (f'{pair.strip()!r}: type one "property = value" per line or '
                            f'separated by ";", e.g. dry mass = 1; wet mass = 6.667')
+        unit = match.group(3)
+        if unit and unit.lower() == 'dimensionless':
+            unit = 'dimensionless'
         parsed.append((prop, spec.parse_number_loose(match.group(2)),
-                       match.group(3) or PROPERTY_UNITS[prop]))
+                       unit or PROPERTY_UNITS.get(prop) or md[prop]['unitName']))
     for prop, amount, unit in parsed:
         if not set_property(sheets, flow, prop, amount, unit, 'Value given in the review.'):
             return False, f'no exchange is named {flow!r} any more'
     return True, f'{flow!r}: ' + '; '.join(f'{p} = {a:g} {u}' for p, a, u in parsed)
+
+
+def _activity_mask(exchanges, activity: str):
+    """The rows of one activity -- every row when the sheet names none."""
+    if activity and 'activityName' in exchanges.columns:
+        mask = _text_series(exchanges['activityName']) == activity
+        if mask.any():
+            return mask
+    return pd.Series(True, index=exchanges.index)
+
+
+def answer_amounts(sheets: dict, flow: str, value, activity: str = '',
+                   kind: str = COMMENT_AMOUNT_KIND) -> tuple:
+    """
+    Exchange amounts typed in the review: a number for the flow an amount
+    finding names, or one "Name (compartment / subcompartment) = amount unit"
+    per line (';'-separated in a choice) -- "Name = amount unit" for a bought
+    input -- set on the activity's row of that name and place, or added as a
+    row where it has none.  Text after "--" is added to the row's comment.
+    The uncertainty of an added row is filled by the checks that follow, as
+    for any other row.
+    """
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or 'name' not in exchanges.columns:
+        return False, 'no exchanges sheet'
+    text = str(value).strip()
+    for column in ('amount', 'comment', 'unitName', 'compartment', 'subcompartment', 'group', 'name'):
+        if column in exchanges.columns and exchanges[column].dtype != object:
+            exchanges[column] = exchanges[column].astype(object)
+    mine = _activity_mask(exchanges, activity)
+
+    bare = _BARE_AMOUNT_RE.match(text)
+    if bare and kind != COMMENT_AMOUNT_KIND:
+        # An input's outputs are named rows: a bare number says which of them?
+        return False, ('type the outputs, one "Name (compartment / subcompartment) = amount '
+                       'unit" per line')
+    if bare:
+        rows = exchanges.index[mine & (_text_series(exchanges['name']) == flow)]
+        if len(rows) != 1:
+            return False, (f'{len(rows)} rows are named {flow!r} -- give each as "{flow} '
+                           f'(compartment / subcompartment) = amount"' if rows.size else
+                           f'no exchange is named {flow!r} any more')
+        old = exchanges.at[rows[0], 'amount']
+        exchanges.at[rows[0], 'amount'] = spec.parse_number_loose(bare.group('amount'))
+        return True, f'{flow!r}: amount {old} -> {exchanges.at[rows[0], "amount"]:g}'
+
+    # One output per line -- or per '; ' within one line (a choice's outputs),
+    # never splitting a comment's own '; ' off the line it belongs to.
+    lines = [p.strip() for p in re.split(r'\n|;\s*(?=[^;\n]*\([^()\n]*/[^()\n]*\)\s*=)', text)
+             if p.strip()]
+    parsed = []
+    elementary = master_data_names()['elementary']
+    import skill_checks
+    md_units = skill_checks.master_data().get('elementary', {})
+    md_inputs = skill_checks.master_data().get('intermediate', {})
+    for text_line in lines:
+        match = _AMOUNT_LINE_RE.match(text_line)
+        bought = None if match else _INPUT_LINE_RE.match(text_line)
+        if bought:
+            name = bought.group('name').strip()
+            unit = bought.group('unit') or (md_inputs.get(name) or {}).get('unitName') or ''
+            if md_inputs and name not in md_inputs:
+                return False, f'{name!r} is no product of the master data'
+            parsed.append((name, '', '', spec.parse_number_loose(bought.group('amount')), unit,
+                           (bought.group('comment') or '').strip()))
+            continue
+        if not match:
+            return False, (f'{text_line!r}: type one "Name (compartment / subcompartment) = '
+                           f'amount unit" per line')
+        name, compartment, sub = (match.group('name').strip(), match.group('compartment').strip(),
+                                  match.group('subcompartment').strip())
+        allowed = elementary.get(name)
+        if allowed and (compartment, sub) not in allowed and sub:
+            return False, (f'{name!r} does not exist in {placement_value(compartment, sub)!r}; '
+                           f'pick one of: ' + ', '.join(placement_value(c, s) for c, s in sorted(allowed)))
+        unit = match.group('unit') or md_units.get(f'{name}|{compartment}|{sub}') or ''
+        expected_unit = md_units.get(f'{name}|{compartment}|{sub}')
+        if expected_unit and unit != expected_unit:
+            return False, f'{name!r} is measured in {expected_unit}, not {unit}'
+        parsed.append((name, compartment, sub, spec.parse_number_loose(match.group('amount')),
+                       unit, (match.group('comment') or '').strip()))
+
+    def where(compartment, sub):
+        return f' ({placement_value(compartment, sub)})' if compartment else ''
+
+    done, added = [], []
+    template = exchanges[mine].iloc[0] if mine.any() else None
+    for name, compartment, sub, amount, unit, comment in parsed:
+        same = (mine & (_text_series(exchanges['name']) == name)
+                & (_text_series(exchanges['compartment']) == compartment)
+                & (_text_series(exchanges['subcompartment']) == sub))
+        rows = exchanges.index[same]
+        if len(rows) > 1:
+            return False, f'{len(rows)} rows of {name!r}{where(compartment, sub)}'
+        if len(rows) == 1:
+            again = pd.to_numeric(exchanges.at[rows[0], 'amount'], errors='coerce') == amount
+            exchanges.at[rows[0], 'amount'] = amount
+            if comment and 'comment' in exchanges.columns:
+                before = _first_text(exchanges.loc[[rows[0]]], 'comment')
+                # A kept answer is applied again on every run: its comment is
+                # added once, not once a run -- and not again over a comment
+                # reworded since, when the amount is the one it already has.
+                if ' '.join(comment.split()) not in ' '.join(before.split()) \
+                        and not (again and before):
+                    exchanges.at[rows[0], 'comment'] = ' '.join(p for p in (before, comment) if p)
+            done.append(f"{name}{where(compartment, sub)} = {amount:g} {unit}")
+            continue
+        row = {c: None for c in exchanges.columns}
+        if template is not None:
+            row.update({c: template.get(c) for c in ('activityName', 'geography')
+                        if c in exchanges.columns})
+        row.update({'group': 'FromTechnosphere' if not compartment else
+                    'FromEnvironment' if compartment == 'natural resource' else 'ToEnvironment',
+                    'name': name, 'compartment': compartment or None,
+                    'subcompartment': sub or None, 'unitName': unit, 'amount': amount,
+                    'comment': comment or None})
+        added.append({c: v for c, v in row.items() if c in exchanges.columns or c in (
+            'group', 'name', 'compartment', 'subcompartment', 'unitName', 'amount', 'comment')})
+        done.append(f"{name}{where(compartment, sub)} = {amount:g} {unit} added")
+    if added:
+        sheets['exchanges'] = pd.concat([exchanges, pd.DataFrame(added)], ignore_index=True)
+    return True, '; '.join(done)
+
+
+def answer_unit(sheets: dict, flow: str, value) -> tuple:
+    """The Master Data unit for a flow entered in another: unit and amount
+    converted together, where the conversion is exact."""
+    import skill_checks
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or 'unitName' not in exchanges.columns:
+        return False, 'no exchanges sheet'
+    target = str(value).strip()
+    mask = (_text_series(exchanges['name']) == flow) & (_text_series(exchanges['unitName']) != target)
+    if not mask.any():
+        return True, f'{flow!r} is in {target} already'
+    for column in ('unitName', 'amount'):
+        if exchanges[column].dtype != object:
+            exchanges[column] = exchanges[column].astype(object)
+    done = []
+    for idx in exchanges.index[mask]:
+        old = _text_series(exchanges.loc[[idx], 'unitName']).iloc[0]
+        factor = skill_checks.unit_factor(old, target)
+        if factor is None:
+            return False, (f'there is no exact conversion from {old} to {target}: choose the '
+                           f'flow measured in {old}, or recalculate the amount by hand')
+        amount = pd.to_numeric(exchanges.at[idx, 'amount'], errors='coerce')
+        exchanges.at[idx, 'amount'] = float(amount) * factor
+        exchanges.at[idx, 'unitName'] = target
+        done.append(f'{float(amount):g} {old} -> {float(amount) * factor:.6g} {target}')
+    return True, f'{flow!r}: ' + '; '.join(done)
+
+
+def answer_property_owner(sheets: dict, old: str, new) -> tuple:
+    """Property rows named for no exchange: renamed to the exchange they belong to."""
+    properties, exchanges = sheets.get('properties'), sheets.get('exchanges')
+    new = str(new).strip()
+    if properties is None or properties.empty or 'name' not in properties.columns:
+        return False, 'no properties sheet'
+    if exchanges is None or not (_text_series(exchanges['name']) == new).any():
+        return False, f'no exchange is named {new!r}'
+    mask = _text_series(properties['name']) == old
+    if not mask.any():
+        return False, f'no property row is named {old!r} any more'
+    if properties['name'].dtype != object:
+        properties['name'] = properties['name'].astype(object)
+    properties.loc[mask, 'name'] = new
+    return True, f'{int(mask.sum())} property row(s) of {old!r} now belong to {new!r}'
 
 
 def apply_fix(sheets: dict, finding_column: str, kind: str, value: str,
@@ -2477,6 +3522,14 @@ def apply_fix(sheets: dict, finding_column: str, kind: str, value: str,
 
     if '«' in str(value):
         return False, 'replace the «…» placeholders with the real values first'
+
+    route = decision_route(finding_column)
+    if route:
+        return _apply_decision(sheets, route[0], route[1], value, activity)
+
+    # A comment's correction: "old -> new" in exactly that cell.
+    if str(finding_column).startswith(comment_checks.CELL_PREFIX):
+        return comment_checks.apply_answer(sheets, finding_column, value, activity)
 
     if finding_column == ZERO_AMOUNT_COLUMN and kind == ZERO_AMOUNT_KIND:
         answer = str(value).strip().lower()
@@ -2631,6 +3684,15 @@ def apply_fix(sheets: dict, finding_column: str, kind: str, value: str,
     # missing properties -- set on the flow's property rows, never its name.
     if finding_column.startswith(EXCHANGE_PREFIX) and kind in PROPERTY_ANSWER_KINDS:
         return answer_properties(sheets, finding_column[len(EXCHANGE_PREFIX):], kind, value)
+
+    # Amounts: the correct value a finding reports -- the amount the comment
+    # gives, the outputs an input requires.  Never a flow name.
+    if finding_column.startswith(EXCHANGE_PREFIX) and kind in AMOUNT_ANSWER_KINDS:
+        return answer_amounts(sheets, finding_column[len(EXCHANGE_PREFIX):], value, activity, kind)
+    if finding_column.startswith(EXCHANGE_PREFIX) and kind == UNIT_ANSWER_KIND:
+        return answer_unit(sheets, finding_column[len(EXCHANGE_PREFIX):], value)
+    if finding_column.startswith(EXCHANGE_PREFIX) and kind == 'properties match no exchange':
+        return answer_property_owner(sheets, finding_column[len(EXCHANGE_PREFIX):], value)
 
     # A flow name: rename it wherever it appears in the exchanges.  The name
     # is the link to the master data, so one answer fixes every row of it.
@@ -3314,7 +4376,6 @@ def fix_elementary_groups(sheets: dict, dataset: str, activity: str,
     bought: dict = {}
     cleared: dict = {}                      # name -> the placement cells emptied
     placed: dict = {}
-    decisions = load_decisions()
     for idx, row in exchanges[groups == 'FromEnvironment'].iterrows():
         name = str(row['name'] or '').strip()
         if not name or name.lower() == 'nan' or name.lower() in known['elementary_lower']:
@@ -3344,17 +4405,8 @@ def fix_elementary_groups(sheets: dict, dataset: str, activity: str,
         by_lower = {f.lower(): f for f in fitting}
         options = [('a bought product -> FromTechnosphere', 'FromTechnosphere')] + [
             (f'a resource -> {by_lower[n]}', by_lower[n]) for n in near]
-        remembered = (decisions.get(decision_signature(column, kind, found) or '') or {}).get('value')
-        key = f'{project}||{dataset}|{column}|{kind}'
-        if remembered and not _fix_rejected(key):
-            ok, description = apply_fix(sheets, column, kind, remembered)
-            if ok:
-                applied[key] = (f'{description} (your earlier answer)', dataset)
-                findings.append(Finding(
-                    dataset, activity, column, found, remembered, kind, True, 'WARNING',
-                    f'{count} row(s). Settled as you answered before: {remembered!r}.',
-                    '18 (agri)', project, remembered))
-                continue
+        # An answer given before is kept in the review workbook and applied
+        # with the others, before this runs: a row still here is unanswered.
         findings.append(Finding(
             dataset, activity, column, found, 'a bought product, or a resource',
             kind, False, 'ACCEPTABLE_FOR_NOW',
@@ -3544,6 +4596,10 @@ def check_exchange_names(sheets: dict, dataset: str, activity: str,
     known = master_data_names()
     findings = []
     seen: set = set()
+    # The names as compared below, worked out once (the exchanges are not
+    # changed here): how often each occurs, and which rows carry it.
+    stripped = exchanges['name'].astype(str).str.strip()
+    occurrences = stripped.value_counts().to_dict()
 
     for _, row in exchanges.iterrows():
         name = str(row.get('name', '') or '').strip()
@@ -3563,7 +4619,7 @@ def check_exchange_names(sheets: dict, dataset: str, activity: str,
         else:
             name_checked = False
             seen.add((name, kind))
-        count = int((exchanges['name'].astype(str).str.strip() == name).sum())
+        count = int(occurrences.get(name, 0))
 
         if group in _OWN_PRODUCT_GROUPS:
             continue          # the dataset's own product: new by definition
@@ -3611,7 +4667,7 @@ def check_exchange_names(sheets: dict, dataset: str, activity: str,
                     elif fitting:
                         # Several fit the compartment: let the provider's own
                         # words (the rest of the name, the comments) decide.
-                        rows = exchanges[exchanges['name'].astype(str).str.strip() == name]
+                        rows = exchanges[stripped == name]
                         evidence = ' '.join(
                             [strip_match_noise(name)]
                             + [str(v) for column in ('comment', 'uncertainty comment')
@@ -3739,7 +4795,8 @@ def check_exchange_names(sheets: dict, dataset: str, activity: str,
             continue
         # A flow this pipeline invents ("diesel used in, ...") is not meant
         # to be in ecoinvent -- it is declared in master_data_lookup.json.
-        # Missing there, the answer is to DECLARE it, never to rename it to
+        # Missing there, Agri Diesel would not have written it, so the row is
+        # stale: re-run or delete it, never rename it to
         # whatever it resembles: the nearest name is the field operation
         # itself, and taking that would turn the fuel into the operation.
         if name.lower().startswith('diesel used in'):
@@ -3747,10 +4804,12 @@ def check_exchange_names(sheets: dict, dataset: str, activity: str,
                 EXCHANGE_PREFIX + name, name, 'a declared custom flow',
                 'custom flow is not declared in the master-data lookup',
                 'BLOCKING',
-                f"{count} row(s). This is one of the pipeline's own flows, so "
-                f'it belongs in master_data_lookup.json (and its classification '
-                f'in master_data_classifications.json). Do NOT rename it -- '
-                f'without the entry the .spold ships a self-generated id.',
+                f"{count} row(s). This is one of the pipeline's own flows, and "
+                f'Agri Diesel writes none that is missing from '
+                f'master_data_lookup.json -- this row is from an earlier run or '
+                f'the input: run Agri Diesel again (it removes it) or delete it. '
+                f'Do NOT rename it -- without the entry the .spold ships a '
+                f'self-generated id.',
                 '', False, ()))
             continue
 
@@ -4000,6 +5059,21 @@ def _cell(value) -> str:
 _MD_TOLERANCE = 1e-6               # relative: a difference below this is rounding
 
 
+_MASS_PROPERTIES = ('wet mass', 'dry mass', 'water in wet mass', 'water content')
+
+
+def _masses_consistent(props) -> bool:
+    """Do a flow's Master Data mass properties satisfy wet mass = dry mass +
+    water in wet mass and water content = water in wet mass / dry mass?  (True
+    where it does not give all four: nothing contradicts.)"""
+    values = {k: ((props or {}).get(k) or {}).get('amount') for k in _MASS_PROPERTIES}
+    if any(v is None for v in values.values()):
+        return True
+    wet, dry, water, content = (float(values[k]) for k in _MASS_PROPERTIES)
+    return (abs(wet - (dry + water)) <= 0.01 * max(abs(wet), 1e-9)
+            and bool(dry) and abs(content - water / dry) <= 0.01 * max(abs(content), 1e-9))
+
+
 def apply_master_data_properties(sheets: dict, dataset: str, activity: str,
                                  project: str, applied: dict) -> list:
     """
@@ -4024,7 +5098,7 @@ def apply_master_data_properties(sheets: dict, dataset: str, activity: str,
             {'name', 'propertyName', 'amount'} <= set(properties.columns):
         for _, p in properties.iterrows():
             current.setdefault((_cell(p.get('name')), _cell(p.get('propertyName')).lower()), p)
-    changes = []
+    changes, pending = [], []
     flows = exchanges[_text_series(exchanges['group']).isin(_PROPERTY_GROUPS)]
     # The price of what the dataset itself produces is its own data -- it
     # drives the economic allocation and varies by variety and region -- so
@@ -4032,9 +5106,15 @@ def apply_master_data_properties(sheets: dict, dataset: str, activity: str,
     own_product = {n: True for n, g in zip(_text_series(flows['name']), _text_series(flows['group']))
                    if g in ('ReferenceProduct', 'ByProduct')}
     for name in dict.fromkeys(_text_series(flows['name'])):
+        # Master Data's mass properties that contradict each other ("mandarin,
+        # fresh grade": dry mass 0.11, water in wet mass 0.47, water content
+        # 0.89) are no standard for the dataset's own product: its own set --
+        # the provider's, or the one answered in the review -- is kept.  A
+        # bought input follows Master Data as it is.
+        skip = _MASS_PROPERTIES if own_product.get(name) and not _masses_consistent(md.get(name)) else ()
         for prop, info in sorted((md.get(name) or {}).items()):
             value, unit = info.get('amount'), info.get('unitName')
-            if value is None:
+            if value is None or prop.lower() in skip:
                 continue
             had = current.get((name, prop.lower()))
             if had is not None and not _blank(had.get('mathematicalRelation')):
@@ -4048,10 +5128,11 @@ def apply_master_data_properties(sheets: dict, dataset: str, activity: str,
                 continue                       # the dataset's own price: allocation data
             before = ('missing' if old is None or pd.isna(old)
                       else f'{old:g} {_cell(had.get("unitName"))}'.strip())
-            set_property(sheets, name, prop, value, unit,
-                         'Master Data value.' if before == 'missing'
-                         else f'Master Data value (the dataset had {before}).')
+            pending.append((name, prop, value, unit,
+                            'Master Data value.' if before == 'missing'
+                            else f'Master Data value (the dataset had {before}).'))
             changes.append(f'{name}: {prop} {before} -> {value:g} {unit}')
+    set_properties(sheets, pending)          # all at once: the result of one after the other
     if not changes:
         return []
     applied[key] = (f'{len(changes)} propert(ies) set to Master Data: ' + '; '.join(changes),
@@ -4222,53 +5303,82 @@ def drop_zero_exchanges(sheets: dict, dataset: str, activity: str,
                      ('Keep them as they are', 'keep')))]
 
 
-def regional_decision(decisions: dict, kind: str, found, options) -> dict | None:
+DIESEL_DROPPED_KIND = 'diesel row agri diesel does not write'
+_CUSTOM_FLOWS: list = []
+
+
+def _declared_custom_flows() -> set:
+    """The custom flows master_data_lookup.json declares, lowercased."""
+    if not _CUSTOM_FLOWS:
+        import json
+        from config_new_datasets import MASTER_DATA_LOOKUP_FILE
+        try:
+            with open(MASTER_DATA_LOOKUP_FILE, encoding='utf-8') as handle:
+                _CUSTOM_FLOWS.append({str(k).strip().lower() for k in json.load(handle)})
+        except Exception:
+            _CUSTOM_FLOWS.append(set())
+    return _CUSTOM_FLOWS[0]
+
+
+def drop_stale_diesel(sheets: dict, dataset: str, activity: str, project: str,
+                      applied: dict) -> list:
     """
-    A remembered answer for the same flow under another region tag.
-
-    'Water, CN: Nei Mongol' and 'Water, MN: Arhangay' are one question --
-    which ecoinvent flow is this bare 'Water' -- asked once per province.
-    Once it is answered for one region it is answered for all of them,
-    provided that every earlier answer for that flow agrees, and that the
-    answer is one of the flows offered for THIS row (the options already fit
-    its compartment, so a resource is never answered with an emission).
+    A "diesel used in <operation>" row Agri Diesel does not write -- the
+    operation is outside the diesel project's scope (DIESEL_OUT_OF_SCOPE_FOS),
+    or its flow is declared nowhere -- is an earlier run's or the input's: it
+    is dropped, as Agri Diesel drops it, and listed in the deletions log.
+    apply = no in Corrections keeps it.
     """
-    if kind != 'exchange name uses a qualifier ecoinvent does not have':
-        return None
-    name = str(found or '').strip()
-    head = strip_match_noise(name).lower()
-    if not head or head == name.lower():
-        return None                         # no region tag to set aside
-    offered = {str(value) for _label, value in options}
-    matches = [d for d in decisions.values()
-               if d.get('kind') == kind
-               and strip_match_noise(d.get('found', '')).lower() == head
-               and str(d.get('found', '')).strip().lower() != head]
-    values = {d['value'] for d in matches}
-    if len(values) != 1 or not values <= offered:
-        return None
-    return matches[0]
+    from config_new_datasets import DIESEL_OUT_OF_SCOPE_FOS
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or 'name' not in exchanges.columns:
+        return []
+    out_of_scope = {f.strip().lower() for f in DIESEL_OUT_OF_SCOPE_FOS}
+    declared = _declared_custom_flows()
+    names = exchanges['name'].map(lambda n: '' if _blank(n) else str(n).strip())
+    stale: dict = {}
+    for idx, name in names.items():
+        canonical = name.lower().replace('diesel used in, ', 'diesel used in ', 1)
+        if not canonical.startswith('diesel used in '):
+            continue
+        operation = canonical[len('diesel used in '):].strip()
+        if operation in out_of_scope or canonical not in declared:
+            stale.setdefault(name, []).append(idx)
+    findings = []
+    for name, rows in stale.items():
+        operation = re.sub(r'(?i)^diesel used in,?\s*', '', name)
+        why = ('its field operation is outside the scope of the diesel project'
+               if operation.lower() in out_of_scope else
+               'its flow is declared nowhere (master_data_lookup.json)')
+        key = f'{project}||{dataset}|{EXCHANGE_PREFIX}{name}|{DIESEL_DROPPED_KIND}'
+        if _fix_rejected(key):
+            continue
+        gone = [describe_row(r) for _, r in exchanges.loc[rows].iterrows()]
+        exchanges = exchanges.drop(index=rows)
+        applied[key] = (f'dropped {len(rows)} row(s): {why}. ' + deleted_note(gone), dataset)
+        findings.append(Finding(dataset, activity, EXCHANGE_PREFIX + name, f'{len(rows)} row(s)',
+                                '(dropped)', DIESEL_DROPPED_KIND, True, 'WARNING',
+                                f'Agri Diesel writes no diesel row for {operation!r}: {why}. '
+                                f'The row is dropped, as a full run drops it.', '9 (agri)', project))
+    if stale:
+        sheets['exchanges'] = exchanges.reset_index(drop=True)
+    return findings
 
 
-def _apply_exchange_finding(sheets, exchanges_sheet, decisions, applied, findings,
+def _apply_exchange_finding(sheets, exchanges_sheet, settled, applied, findings,
                             dataset, first_activity, project, column, found, expected,
                             kind, severity, note, proposal, certain, options) -> bool:
     """Apply one exchange-name or placement finding when it is certain, and
-    record it.  Returns True when a flow was renamed."""
+    record it.  Returns True when a flow was renamed.  `settled`: this
+    dataset's answers kept in the review workbook (settled_answers)."""
     fixed = renamed = False
-    # A remembered decision is exactly as certain as a case fix against
-    # the master data: some human already settled this same flow name
-    # once, so every dataset that repeats it gets the same answer rather
-    # than asking again.
-    # The data first: when the row's own name, compartment and comments
-    # already settle the answer (certain), that answer stands, and a
-    # remembered decision only fills in where the data cannot decide.
-    cached = None if (certain and proposal) else (
-        decisions.get(decision_signature(column, kind, found) or '')
-        or regional_decision(decisions, kind, found, options))
-    if cached:
-        proposal, certain, options = cached['value'], True, ()
-        note = f'{note} (remembered decision from {cached["first_seen"]})'
+    # Your answer for this dataset is as certain as a case fix against the
+    # master data.  The data first: when the row's own name, compartment and
+    # comments already settle the answer (certain), that answer stands.
+    answered = None if (certain and proposal) else settled.get((column, kind))
+    if answered:
+        proposal, certain, options = answered, True, ()
+        note = f'{note} (as you answered)'
     # A certain correction has exactly one right answer -- a case fix
     # against the master data, or an exact SimaPro/qualifier lookup --
     # so it is applied outright, the same as a whitespace tidy-up or the
@@ -4319,7 +5429,8 @@ def _apply_exchange_finding(sheets, exchanges_sheet, decisions, applied, finding
 
 
 def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
-                    project: str = '', sheets: dict | None = None):
+                    project: str = '', sheets: dict | None = None,
+                    find_your_edits: bool = False):
     """
     Process one dataset workbook.  Returns (sheets, findings, changed, applied).
 
@@ -4327,12 +5438,22 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     validates the corrected dataset and the finding they answer disappears
     instead of being reported all over again.  `sheets` is the workbook as
     already read by the caller (a copy is worked on); read here otherwise.
+
+    `find_your_edits` (a re-check): what you changed in the workbook since the
+    pipeline last wrote it is found, logged and kept -- your edits win over
+    kept answers and automatic corrections (your_edits.py).
     """
     sheets    = (pd.read_excel(path, sheet_name=None) if sheets is None
                  else {name: frame.copy(deep=True) for name, frame in sheets.items()})
+    dataset   = os.path.basename(path)
+    # Your edits since the last write, read off the workbook as you left it.
+    new_edits = your_edits.detect(project, dataset, sheets) if find_your_edits and project else []
+    mine = your_edits.kept_edits(project, dataset) if project else []
+    # A product you renamed takes its properties along -- before the rule
+    # that renames a product to its properties' name could undo the rename.
+    followed = your_edits.follow_renames(sheets, mine)
     from config_new_datasets import drop_template_guidance
     drop_template_guidance(sheets, path, 'meta model')
-    dataset   = os.path.basename(path)
     global _REJECTED_FIXES
     meta_facts.load(project, dataset, sheets)
     try:
@@ -4341,10 +5462,33 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     except Exception:
         _REJECTED_FIXES = set()
     profile   = profile_for(project)
-    decisions = load_decisions()
+    # The answers that last, kept in the project's review workbook, under the
+    # ones being applied now: every run applies them again (a full one starts
+    # from the input), and a scan shows the dataset as answered.
+    typed = set(answers or {})
+    try:
+        import review_workbook
+        kept = ({k: v for k, v in review_workbook.key_answers(project).items() if answer_lasts(k)}
+                if project else {})
+    except Exception:
+        kept = {}
+    # Typed afresh: not a kept answer, or another value than the kept one.
+    fresh = {k for k, v in (answers or {}).items()
+             if k not in kept or str(kept[k]).strip() != str(v).strip()}
+    answers = {**kept, **(answers or {})}
+    settled = settled_answers(answers, project, dataset)
     findings: list[Finding] = []
     renames: dict[str, str] = {}
     applied: dict = {}
+    # Your edits in the workbook since the pipeline last wrote it: logged once.
+    for edit in new_edits:
+        after = (edit['value'] if edit['column'] != your_edits.ROW or edit['value'] == your_edits.DELETED
+                 else '(row added)')
+        applied[f'{project}||{dataset}|{your_edits.describe(edit)}|{your_edits.KIND}'] = (
+            f'{edit["before"] or "(empty)"} -> {after or "(empty)"}', dataset)
+    for moved in followed:
+        applied[f'{project}||{dataset}|properties: {moved}|{your_edits.KIND}'] = (
+            f'{moved}, as the product you renamed', dataset)
 
     # The meta cells as they were before any answer: two answers about the same
     # comment (its years, and a wrong crop name in it) are each a full text
@@ -4359,16 +5503,65 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
         if _fix_rejected(key):
             continue                        # you set this answer to apply = no
         column, kind = split_key_rest(rest)
+        # The activity was renamed in the run that asked the question (the
+        # name set from the dataset): a workbook of one activity still has
+        # only that one for the answer to go to.
+        meta_now = sheets.get('meta')
+        if (key_activity and meta_now is not None and len(meta_now) == 1
+                and 'activityName' in meta_now.columns
+                and str(meta_now['activityName'].iloc[0]).strip() != key_activity):
+            key_activity = str(meta_now['activityName'].iloc[0]).strip()
+        # An answer written for the whole project: its {placeholders} filled
+        # in from this dataset before it is applied.
+        meta_row = _answer_row(sheets, key_activity)
+        if meta_row is not None and isinstance(value, str) and '{' in value:
+            value, unfilled = fill_placeholders(
+                value, answer_placeholders(meta_row, sheets.get('exchanges')))
+            if unfilled:
+                findings.append(Finding(dataset, '', column, value, '',
+                                        'your_fix could not be applied', False, 'BLOCKING',
+                                        f'{", ".join("{" + p + "}" for p in unfilled)} has no '
+                                        f'value in this dataset (known: '
+                                        f'{", ".join("{" + p + "}" for p in PLACEHOLDERS)}). '
+                                        f'Type the text for this dataset instead.', '', project))
+                continue
         value = merge_text_answer(meta_before, sheets.get('meta'), column, key_activity, value)
+        # A kept answer -- not typed afresh -- that would undo an edit of
+        # yours (a cell you changed, a row you deleted): your edit wins, and
+        # the answer is retired from the review.
+        if mine and key in kept and key not in fresh:
+            trial = {name: frame.copy(deep=True) for name, frame in sheets.items()}
+            clash = (your_edits.conflicts(mine, sheets, trial)
+                     if apply_fix(trial, column, kind, value, key_activity)[0] else [])
+            if clash:
+                your_edits.retire(project, key)
+                applied[f'{project}||{dataset}|{column}|{your_edits.RETIRED_KIND}'] = (
+                    f'{str(value)[:120]} -- not applied again: {clash[0]}', dataset)
+                findings.append(Finding(
+                    dataset, key_activity or '', column, str(value)[:200], '',
+                    your_edits.RETIRED_KIND, True, 'WARNING',
+                    f'The answer kept in the review would undo your edit: {"; ".join(clash)}. '
+                    f'Your edit wins; the answer is no longer applied.', '', project))
+                continue
+        before = _sheets_fingerprint(sheets)
         ok, description = apply_fix(sheets, column, kind, value, key_activity)
         if ok:
-            applied[key] = (description, dataset)
+            # Recorded -- and so written and logged -- only when it changed
+            # the dataset: a kept answer it already reads as is not a
+            # correction, run after run.
+            if key in typed or _sheets_fingerprint(sheets) != before:
+                applied[key] = (description, dataset)
+        elif key in kept and key not in typed:
+            continue    # a kept answer whose flow or text is no longer there: done before
         else:
             findings.append(Finding(dataset, '', column, value, '',
                                     f'your_fix could not be applied: {description}',
                                     False, 'BLOCKING',
                                     'Correct the value in the fix sheet and re-run.',
                                     '', project))
+    # A field operation's amount changed by an answer or an edit takes its
+    # diesel with it, as the diesel model computes it.
+    findings.extend(sync_diesel(sheets, dataset, project, applied))
 
     meta = sheets.get('meta')
     if meta is None or meta.empty:
@@ -4426,6 +5619,8 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     findings.extend(fix_geographies(sheets, dataset, project, applied))
     findings.extend(drop_zero_exchanges(sheets, dataset, first_name, project, applied,
                                         answers))
+    # A diesel row Agri Diesel would not write (out of scope, undeclared).
+    findings.extend(drop_stale_diesel(sheets, dataset, first_name, project, applied))
     # Before the meta rows: the allocationComment is built from these prices.
     findings.extend(convert_prices_to_eur2005(sheets, dataset, first_name, project, applied))
 
@@ -4448,7 +5643,7 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
         for (column, found, expected, kind, severity, note, proposal,
              certain, options) in pass_findings:
             renamed_any |= _apply_exchange_finding(
-                sheets, exchanges_sheet, decisions, applied, findings, dataset,
+                sheets, exchanges_sheet, settled, applied, findings, dataset,
                 first_activity, project, column, found, expected, kind, severity,
                 note, proposal, certain, options)
 
@@ -4463,14 +5658,25 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     # review skills (checkdataset, livestock-ecoinvent-check): uncertainty,
     # own-product properties and price, Master Data units and property
     # values, duplicates, template residue, formulas, livestock structure.
+    # The land occupation from the stated yield, before the checks read it
+    # (the land balance, the comment figures).
+    findings.extend(occupation_from_yield(sheets, dataset, project, applied))
+    # The land transformation an occupation comes with, where there is none --
+    # before the checks fill its uncertainty and look at the land balance.
+    findings.extend(transformation_from_yield(sheets, dataset, project, applied))
+    # Citrus, olive and grape irrigation is drip irrigation, said in its comment
+    # before the water rule computes its outputs with it.
+    findings.extend(drip_comment(sheets, dataset, project, applied))
+    # The nitrogen and phosphorus emissions as the project's other datasets
+    # compute theirs, before the checks look for them.
+    findings.extend(nutrient_emissions_from_model(sheets, dataset, project, applied))
+
     import skill_checks
     findings.extend(skill_checks.run(
         sheets, dataset, first_activity, project, applied, Finding, EXCHANGE_PREFIX,
-        placement_column,
-        lambda column, kind, found: (decisions.get(
-            decision_signature(column, kind, found) or '') or {}).get('value'),
-        _fix_rejected,
-        lambda activity: derive_yield({'activityName': activity}, sheets.get('exchanges'))))
+        placement_column, _fix_rejected,
+        lambda activity: activity_yield(sheets, activity),
+        project_nutrient_model(project)))
 
     # The metadata after the exchanges: what it says depends on them -- a
     # pesticide still under its SimaPro name ('Atrazine {RoW}| ...') is not
@@ -4479,7 +5685,7 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     for _, row in meta.iterrows():
         new_row, row_findings, renamed = process_meta_row(
             row, dataset, apply_fixes, profile, project,
-            exchanges=sheets.get('exchanges'), decisions=decisions,
+            exchanges=sheets.get('exchanges'), settled=settled,
             properties=sheets.get('properties'))
         findings.extend(row_findings)
         if renamed:
@@ -4492,8 +5698,61 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     for old, new in renames.items():
         rename_activity(sheets, old, new)
 
+    # Every comment once everything that writes comments has run: repeats
+    # taken out, misspellings, calculations, figures and sources checked.
+    findings.extend(comment_checks.run(sheets, dataset, first_activity, project, applied,
+                                       Finding, _fix_rejected, settled))
+
+    # The decisions the review holds for this dataset, as findings: an
+    # Action_list row each until it is answered.
+    if project:
+        try:
+            import review_workbook
+            findings.extend(review_workbook.decision_findings(
+                project, dataset, sheets, applied, answers))
+        except Exception as exc:
+            print(f'  ! the review\'s decisions could not be read: {exc.__class__.__name__}: {exc}')
+
+    # Your edits made true again wherever this run changed them back.
+    undone = your_edits.protect(sheets, mine) if mine else []
+    if undone:
+        print(f'  {dataset}: your edits kept over {len(undone)} change(s) of this run: '
+              + '; '.join(undone[:3]) + ('; ...' if len(undone) > 3 else ''))
+
     changed = bool(renames) or bool(applied) or any(f.fixed for f in findings)
     return sheets, findings, changed, applied
+
+
+# The project's nutrient emission factors (input_outputs.nutrient_model), read
+# off its datasets once per run: every dataset is checked against them, and
+# they move only when the datasets' own models do.
+_NUTRIENT_MODELS: dict = {}
+_NUTRIENT_MODEL_AGE = 3600          # seconds a run, or a long-running window, keeps one
+
+
+def project_nutrient_model(project: str) -> dict:
+    if not project:
+        return {}
+    paths = tuple(dataset_files(project))
+    cached = _NUTRIENT_MODELS.get(project)
+    if cached and cached[1] == paths and time.time() - cached[0] < _NUTRIENT_MODEL_AGE:
+        return cached[2]
+    activities = []
+    for path in paths:
+        try:
+            frame = pd.read_excel(path, sheet_name='exchanges')
+        except Exception:
+            continue
+        if 'name' not in frame.columns or 'group' not in frame.columns:
+            continue
+        names = (frame['activityName'].map(input_outputs._text) if 'activityName' in frame.columns
+                 else pd.Series('', index=frame.index))
+        for name, rows in frame.groupby(names, sort=False):
+            activities.append(input_outputs._Activity(name, rows, None, {}))
+    import skill_checks
+    model = input_outputs.nutrient_model(activities, skill_checks.master_data().get('properties', {}))
+    _NUTRIENT_MODELS[project] = (time.time(), paths, model)
+    return model
 
 
 def write_dataset(path: str, sheets: dict, applied: dict | None = None) -> None:
@@ -4503,6 +5762,8 @@ def write_dataset(path: str, sheets: dict, applied: dict | None = None) -> None:
     with pd.ExcelWriter(path, engine='openpyxl') as writer:
         for name, frame in sheets.items():
             frame.to_excel(writer, sheet_name=name, index=False)
+    # What the pipeline wrote: a re-check tells your edits from it.
+    your_edits.remember(path, sheets)
     # Every saved workbook gets its matching .spold, whoever saved it: the
     # pipeline passes, a --commit, or the review window.
     write_spold_for(path)
@@ -4525,7 +5786,7 @@ def write_dataset(path: str, sheets: dict, applied: dict | None = None) -> None:
 # pipeline itself does, and a derived file edited in place would drift from
 # its source.
 
-def rebuild_splits(project: str, into: str | None = None) -> tuple:
+def rebuild_splits(project: str, into: str | None = None, stamp=None) -> tuple:
     """
     Rewrite the per-chunk split Excels for a whole project -- into the
     project's crop_datasets_new/, or the folder `into`.
@@ -4552,7 +5813,7 @@ def rebuild_splits(project: str, into: str | None = None) -> tuple:
               for name, frames in combined.items() if frames}
     split_dir = into or os.path.join(project_dir_of(project), 'crop_datasets_new')
     try:
-        diesel.split_crop_datasets(sheets['exchanges'], sheets, split_dir, project)
+        diesel.split_crop_datasets(sheets['exchanges'], sheets, split_dir, project, stamp)
     except Exception as exc:
         return 0, [f'{exc.__class__.__name__}: {exc}']
     return len(glob.glob(os.path.join(split_dir, '*.xlsx'))), []
@@ -4760,7 +6021,8 @@ def ingest_missing(project: str, filenames: list, overwrite: bool = False) -> li
     overwrite=True starts the working copy afresh from its source even when
     one exists: the pipeline does this before every run of the three models,
     so they never act on their own earlier output (and every correction this
-    model makes is re-applied from its fix sheet, decisions and rules).
+    model makes is re-applied from its rules and the answers kept in the
+    review workbook).
 
     An input file already in DataX format (.xlsx: meta/review/exchanges/
     properties/parameters) is carried across unchanged.  A raw EcoSpold2
@@ -4840,6 +6102,10 @@ def main() -> int:
                         help='with --batch: start each working copy afresh from '
                              'input datasets/ first (the pipeline does this before '
                              'the three models)')
+    parser.add_argument('--your-edits', dest='your_edits', action='store_true',
+                        help='a re-check: what you changed in the output workbooks since the '
+                             'last run is your correction, kept over kept answers and '
+                             'automatic corrections (your_edits.py)')
     args = parser.parse_args()
 
     # Same convention as run_pipeline.py: bare invocation opens the
@@ -5020,7 +6286,8 @@ def main() -> int:
             # Always compute the corrected state; whether it reaches disk is a
             # separate decision taken below.
             sheets, findings, _changed, applied = process_dataset(
-                path, True, answers if args.apply else None, project, original)
+                path, True, answers if args.apply else None, project, original,
+                find_your_edits=args.your_edits)
             all_findings.extend(findings)
             all_applied.update(applied)
 
@@ -5044,6 +6311,10 @@ def main() -> int:
                 write_dataset(path, sheets, applied)
                 changed_files += 1
                 committed.extend(kept)
+            else:
+                # Not written: the workbook as it is -- your edits in it
+                # included -- is what the next re-check compares with.
+                your_edits.remember(path, original)
                 written_by_project[project].append(path)
 
     # ── Summary ──────────────────────────────────────────────────────────────
@@ -5139,7 +6410,7 @@ def main() -> int:
                 # The prepare pass: the final pass rewrites the workbook minutes
                 # from now, so only log what was saved.
                 review_workbook.append_changes(project, project_committed,
-                                               project_applied, answers)
+                                               project_applied, answers, refresh_page=False)
                 print(f"  Review:      changes logged; the final pass rewrites "
                       f"{review_workbook.review_path(project)}")
                 continue

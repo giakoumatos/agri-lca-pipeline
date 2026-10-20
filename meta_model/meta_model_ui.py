@@ -17,6 +17,12 @@ chooser, reused under this step's name so there is one input UI rather than
 two that drift apart -- and handed to show_ui(project, filenames), which opens
 already scanned on that selection.
 
+show_ui() opens the HTML review window (review_app.py: the same review, with
+each change marked word by word, one answer per distinct error, and the
+review page with the checks) when HTML_REVIEW is on in the config.  This
+Tkinter window is then the fallback -- or the choice, with HTML_REVIEW =
+False or --tk.  Both share their logic in review_session.py.
+
 Two tabs, matching the two directions the model talks to you in:
 
   Corrections   the IMPORTANT corrections the model makes automatically --
@@ -42,11 +48,9 @@ Nothing in "Needs you" (or a leftover "NEEDS YOUR YES" row) is written until
 Save is pressed; everything saved is appended to the applied_log sheet of
 meta_model_corrections.xlsx.
 
-Answering a "Needs you" row is remembered in meta_model_decisions.json,
-across projects: the NEXT dataset that hits the exact same issue -- the same
-wrong flow name, the same off-template text -- is fixed on scan without
-asking again. Anything whose right answer depends on the rest of the dataset
-(a yield, a date, a blank comment) is never reused; see REUSABLE_KINDS.
+Answering a "Needs you" row writes the answer into the dataset, and keeps it
+in the project's review workbook so a full run applies it again and a "keep"
+is not asked again; see REUSABLE_KINDS.
 
 Author: Andreas Giakoumatos
 Last Updated: 2026-09-30
@@ -54,7 +58,6 @@ Last Updated: 2026-09-30
 
 import os
 import sys
-import time
 import threading
 import traceback
 import tkinter as tk
@@ -70,6 +73,8 @@ sys.path.insert(0, _ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import meta_model_new as model
+# The review's logic, shared with the pipeline app's review page.
+import review_session
 
 _C_BG, _C_ACCENT = '#f5f5f5', '#0078d4'
 _TICK, _UNTICK = '☑', '☐'
@@ -412,8 +417,8 @@ class MetaModelUI:
             messagebox.showinfo(
                 'No review workbook yet',
                 'Scan the datasets first: the review workbook is written by the scan, to '
-                + os.path.join(model.META_OUTPUT_DIR, '<project>', '<project> review.xlsx')
-                + '\n(beside the datasets).')
+                + os.path.join(model.META_OUTPUT_DIR, '<project>', 'review', '<project> review.xlsx')
+                + '\n(apart from the datasets).')
 
     def show_history(self, project, filenames, since=None):
         """
@@ -423,24 +428,7 @@ class MetaModelUI:
         (each run makes them again, and its own scan then finds them done).
         `since` is no longer a filter: the register is shown whole.
         """
-        import review_workbook
-        try:
-            register = review_workbook._register(project)
-        except Exception:
-            return
-        wanted = {os.path.splitext(os.path.basename(n))[0].lower() for n in (filenames or [])}
-        for entry in register.values():
-            dataset = entry['dataset']
-            if wanted and os.path.splitext(dataset)[0].lower() not in wanted:
-                continue
-            status = review_workbook._status(entry)
-            self._applied_log.append({
-                'project': project, 'dataset': dataset, 'column': entry['field'],
-                'issues': f"{entry['issue']}  [{entry['type']}, {status}; "
-                          f"first {entry['first_applied'][:10] or '-'}, "
-                          f"last {entry['last_applied'][:10] or '-'}]",
-                'before': entry['before'], 'after': entry['after'],
-                'when': entry['last_applied'][11:16] or '--:--'})
+        self._applied_log.extend(review_session.history_rows(project, filenames))
 
     # ── data ──────────────────────────────────────────────────────────────
     def _refresh_projects(self):
@@ -573,15 +561,8 @@ class MetaModelUI:
         # are judgement calls, stay in the Corrections tab, and need a yes from you.
         # A correction you set to apply = no in the review workbook stays
         # rejected here too: never auto-applied, shown as a proposal.
-        import review_workbook
-        rejected = set()
-        for project in {c.get('project', '') for c in corrections}:
-            rejected |= review_workbook.rejected_keys(project)
-        for c in corrections:
-            if c['key'] in rejected:
-                c['apply'] = 'no'
-        self._checked = {c['key'] for c in corrections
-                         if str(c.get('apply', 'yes')).lower() != 'no'}
+        review_session.mark_rejected(corrections)
+        self._checked = review_session.default_checked(corrections)
         self._answers = {}
         self._fill_corrections()
         self._fill_needs()
@@ -661,39 +642,8 @@ class MetaModelUI:
         `applied` are exchange fixes and typed answers, keyed like a finding,
         so the finding from the scan that produced them supplies the before.
         """
-        stamp = time.strftime('%H:%M')
-        by_finding = {model.finding_key(f): f for f in self._findings}
-        by_correction = {model.correction_key(c.get('project', ''), c['dataset'],
-                                              c['column']): c for c in self._corrections}
-        for c in committed:
-            self._applied_log.append({
-                'project': c.get('project', ''), 'dataset': c['dataset'],
-                'column': c['column'], 'issues': c.get('issues', ''),
-                'before': c.get('before', ''), 'after': c.get('after', ''),
-                'when': stamp})
-        for key, (description, dataset) in applied.items():
-            project, _, rest = key.partition('||')
-            rest = rest.partition('|')[2]
-            finding = by_finding.get(key)
-            edited = by_correction.get(key)
-            if finding is not None:
-                column, kind = finding.column, finding.kind
-            elif edited is not None:
-                column, kind = edited['column'], ''
-            else:
-                column, kind = model.split_key_rest(rest)
-            if finding is not None:
-                before = str(finding.found)
-            elif edited is not None:
-                before = edited.get('before', '')
-            else:
-                before = ''
-            after = self._answers.get(key) or description
-            self._applied_log.append({
-                'project': project, 'dataset': dataset, 'column': column,
-                'issues': kind or 'your edited text', 'before': before,
-                'after': after if after == description else f'{after}\n\n({description})',
-                'when': stamp})
+        self._applied_log.extend(review_session.applied_rows(
+            committed, applied, self._findings, self._corrections, self._answers))
 
     def _after_auto_apply(self, committed, written, committed_rows=(), applied=None):
         self._busy = False
@@ -764,10 +714,7 @@ class MetaModelUI:
         return str(iid).startswith('a')
 
     def _fill_needs(self):
-        self._needs_rows = [f for f in self._findings
-                            if f.severity in model.NEEDS_HUMAN]
-        order = {'BLOCKING': 0, 'ACCEPTABLE_FOR_NOW': 1}
-        self._needs_rows.sort(key=lambda f: (order.get(f.severity, 2), f.dataset))
+        self._needs_rows = review_session.needs_rows(self._findings)
         self._refresh_field_filter(self._needs_filter_cb, self._needs_filter,
                                    {f.column for f in self._needs_rows})
         active = self._needs_filter.get()
@@ -953,22 +900,6 @@ class MetaModelUI:
         self._set_answer()
 
     # ── saving ────────────────────────────────────────────────────────────
-    def _remember_answers(self):
-        """
-        Feed every answer about to be saved into the cross-dataset decision
-        cache, so the next dataset with the exact same issue is fixed on
-        scan rather than asked again -- one review per distinct issue, not
-        one per dataset. Answers that cannot be safely reused (a yield, a
-        date, an empty column -- a different right answer each time) are
-        skipped by model.remember_decision; see model.REUSABLE_KINDS.
-        """
-        by_finding = {model.finding_key(f): f for f in self._findings}
-        for key, value in self._answers.items():
-            finding = by_finding.get(key)
-            if finding is not None:
-                model.remember_decision(finding.column, finding.kind, finding.found,
-                                        value, finding.project, finding.dataset)
-
     def _save(self):
         if self._busy:
             messagebox.showinfo(
@@ -989,8 +920,6 @@ class MetaModelUI:
                 + f',\n\ninto {len(self._selected_paths())} dataset(s) of "{self._project.get()}"?\n\n'
                   'Every saved change is recorded in the applied_log sheet.'):
             return
-
-        self._remember_answers()
 
         self._busy = True
         self._save_btn.config(state='disabled')
@@ -1037,9 +966,19 @@ class MetaModelUI:
 def show_ui(project=None, filenames=None, history_since=None):
     """The review window, opened on `project`/`filenames` and scanned.
 
+    The HTML review window (review_app.py) when the config asks for it
+    (HTML_REVIEW), this Tkinter one otherwise -- or when that cannot open.
+
     history_since ('YYYY-MM-DD HH:MM:SS'): also list in the Corrections tab
     what was written to these datasets since then -- how run_pipeline.py
     shows the corrections it has just made."""
+    import review_app
+    if review_app.wanted():
+        try:
+            review_app.launch_review(project, filenames, history=bool(project))
+            return
+        except review_app.AppUnavailable as exc:
+            print(f'  The HTML review could not open ({exc}) -- using this window instead.')
     root = tk.Tk()
     window = MetaModelUI(root, project=project, filenames=filenames)
     if project:

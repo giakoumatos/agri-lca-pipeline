@@ -8,15 +8,29 @@ Uses pyecospold — mirrors the reference at
 C:\\python\\spold_converter_project\\spold_to_excel_datax_format.py
 
 Author: Andreas Giakoumatos
-Last Updated: 2026-08-25
+Last Updated: 2026-10-19
 """
 
 import math
 import os
+import re
 import sys
 import pandas as pd
 from pyecospold import parse_file_v2
 from pyecospold.model_v2 import ActivityDataset
+import pyecospold.lxmlh.helpers as _pyecospold_helpers
+
+
+def _attribute_list(parent, attribute, attr_type=str):
+    """pyecospold's get_attribute_list, keeping the words apart.  Its own deletes
+    every run of two or more spaces (meant for indentation), which glued the
+    provider's synonyms, extrapolations and exchange comments together."""
+    convert = _pyecospold_helpers.TYPE_FUNC_MAP.get(attr_type, attr_type)
+    return [convert(re.sub(r'\s+', ' ', e.text or '').strip())
+            for e in _pyecospold_helpers.get_element_list(parent, attribute)]
+
+
+_pyecospold_helpers.get_attribute_list = _attribute_list
 
 _NS = 'http://www.EcoInvent.org/EcoSpold02'
 
@@ -76,8 +90,37 @@ def _sg(obj, attr, default=''):
 
 def _paragraphs(texts) -> str:
     """All <text> paragraphs of a comment, one per line -- the way the
-    converter splits a multi-line comment back into paragraphs."""
-    return '\n'.join(str(t).strip() for t in texts if t is not None and str(t).strip())
+    converter splits a multi-line comment back into paragraphs.  A line break
+    or a run of spaces inside one paragraph becomes a single space."""
+    out = []
+    for t in texts:
+        if t is None:
+            continue
+        line = re.sub(r' {2,}', ' ', re.sub(r'\s*\n\s*', ' ', str(t))).strip()
+        if line:
+            out.append(line)
+    return '\n'.join(out)
+
+
+def _texts_of(obj) -> list:
+    """The <text> paragraphs of a comment element, as written in the file.
+
+    Not pyecospold's own .texts: that deletes every run of two or more spaces
+    (meant for indentation), which glued the provider's words together --
+    'the  values are of  35 ha' came out as 'thevalues are of35 ha'."""
+    if obj is None:
+        return []
+    try:
+        elems = obj.findall('{%s}text' % _NS)
+    except Exception:
+        return list(getattr(obj, 'texts', None) or [])
+
+    def _index(e):
+        try:
+            return int(e.get('index', 0))
+        except (TypeError, ValueError):
+            return 0
+    return [e.text for e in sorted(elems, key=_index) if e.text]
 
 
 def _join(val):
@@ -91,8 +134,8 @@ def _join(val):
                 continue
             if isinstance(v, str):
                 parts.append(v)
-            elif hasattr(v, 'texts') and v.texts:
-                parts.append(_paragraphs(v.texts))
+            elif _texts_of(v):
+                parts.append(_paragraphs(_texts_of(v)))
             elif hasattr(v, 'text') and v.text:
                 parts.append(str(v.text))
             else:
@@ -100,8 +143,8 @@ def _join(val):
                 if s:
                     parts.append(s)
         return ', '.join(p for p in parts if p)
-    if hasattr(val, 'texts') and val.texts:
-        return _paragraphs(val.texts)
+    if _texts_of(val):
+        return _paragraphs(_texts_of(val))
     if hasattr(val, 'text') and val.text:
         return str(val.text)
     return str(val) if val else ''
@@ -123,8 +166,8 @@ def _comment1(obj):
     c0 = comments[0]
     if isinstance(c0, str):
         return c0
-    if hasattr(c0, 'texts') and c0.texts:
-        return _paragraphs(c0.texts)
+    if _texts_of(c0):
+        return _paragraphs(_texts_of(c0))
     return _join(c0)
 
 
@@ -238,7 +281,7 @@ def read_spold(spold_file: str) -> dict[str, pd.DataFrame]:
             geo_comments = _sg(geo_obj, 'comments', [])
             if isinstance(geo_comments, list) and geo_comments:
                 c = geo_comments[0]
-                geo_comment = _paragraphs(c.texts) if hasattr(c, 'texts') and c.texts else _join(c)
+                geo_comment = _paragraphs(_texts_of(c)) if _texts_of(c) else _join(c)
 
         tech_comment = ''
         if tech is not None:
@@ -251,12 +294,12 @@ def read_spold(spold_file: str) -> dict[str, pd.DataFrame]:
         alloc_comment = ''
         if hasattr(act_obj, 'allocationComment') and act_obj.allocationComment is not None:
             ac = act_obj.allocationComment
-            alloc_comment = _paragraphs(ac.texts) if hasattr(ac, 'texts') and ac.texts else _join(ac)
+            alloc_comment = _paragraphs(_texts_of(ac)) if _texts_of(ac) else _join(ac)
 
         gen_comment = ''
         if hasattr(act_obj, 'generalComment') and act_obj.generalComment is not None:
             gc = act_obj.generalComment
-            gen_comment = _paragraphs(gc.texts) if hasattr(gc, 'texts') and gc.texts else _join(gc)
+            gen_comment = _paragraphs(_texts_of(gc)) if _texts_of(gc) else _join(gc)
 
         meta_rows.append({
             'activityId':          _sg(act_obj, 'id', ''),

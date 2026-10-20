@@ -78,6 +78,10 @@ except ImportError:          # older config without the three-case diesel model
     DIESEL_TOTAL_FLOWS = ('diesel, burned in agricultural machinery',)
     DIESEL_LHV_MJ_PER_KG = 42.8
     DIESEL_FO_ALIASES = {}
+try:
+    from config_new_datasets import DIESEL_OUT_OF_SCOPE_FOS
+except ImportError:
+    DIESEL_OUT_OF_SCOPE_FOS = ()
 
 # ── Master data (intermediateExchangeId / unitId) for "diesel used in ..." ───
 # Keyed by the canonical ecoinvent flow name, "diesel used in {fo_name}" -- the
@@ -91,12 +95,22 @@ else:
 
 
 def _diesel_master_data(diesel_row_name: str) -> dict:
-    """Return {'intermediateExchangeId', 'unitId'} for a diesel row name, or {} if unknown."""
+    """Return {'intermediateExchangeId', 'unitId'} for a diesel row name, or {} if
+    unknown -- or if its field operation is outside the diesel project's scope."""
     canonical = diesel_row_name.replace('diesel used in, ', 'diesel used in ', 1)
+    if canonical[len('diesel used in '):].strip().lower() in {f.lower() for f in DIESEL_OUT_OF_SCOPE_FOS}:
+        return {}
     entry = _MASTER_DATA.get(canonical)
     if not entry:
         return {}
     return {'intermediateExchangeId': entry['intermediateExchangeId'], 'unitId': entry['unitId']}
+
+
+def has_diesel_flow(fo_name: str) -> bool:
+    """Is "diesel used in {fo_name}" in the master data?  A field operation
+    whose diesel flow is not gets no diesel row -- not even a share of a
+    total: the row would ship a self-generated id no database knows."""
+    return bool(_diesel_master_data(f'diesel used in {fo_name}'))
 
 # Geography fallback order when the crop geography has no direct FO entry
 _GEO_FALLBACKS = ('GLO', 'RoW')
@@ -281,10 +295,60 @@ _FO_APPLICATIONS_SENTENCE = re.compile(
 )
 
 
-def extract_fo_passes_from_comment(comment: str) -> float | None:
+# "6 passes in total (1 ploughing, 1 planting, 3 pulverisations, 1 harvest)",
+# "used 6 times on average ... (1 fertilisation, ..., and 1 harvest)": the
+# total of several operations, then each one's share.  Copied into every
+# operation's comment, the total is no single operation's count.
+_BREAKDOWN_PATTERN = re.compile(
+    rf'\b({_NUMBER_PATTERN})\s+(?:passes?|applications?|treatments?|times|interventions?)\b'
+    r'[^()]{0,80}\(([^()]+)\)', re.IGNORECASE)
+_BREAKDOWN_ITEM = re.compile(rf'(?:^|,|\band\b)\s*({_NUMBER_PATTERN})\s+([a-z][a-z\s-]*?)\s*(?=,|\band\b|$)',
+                             re.IGNORECASE)
+_OWN_OPERATION = re.compile(r'\bfor\s+([a-z][a-z-]+)\s*:', re.IGNORECASE)
+
+
+def _stem(word: str) -> str:
+    word = word.strip().lower()
+    for suffix in ('isations', 'izations', 'isation', 'ization', 'ations', 'ation', 'ings', 'ing', 's'):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            return word[:-len(suffix)]
+    return word
+
+
+def passes_from_breakdown(comment: str, fo_name: str):
+    """(this operation's passes, True) from a total broken down per operation;
+    (None, True) when there is a breakdown but this operation is not in it
+    (or the parts do not add up to the total) -- the total is then nobody's;
+    (None, False) when the comment has no breakdown."""
+    match = _BREAKDOWN_PATTERN.search(comment)
+    if not match:
+        return None, False
+    try:
+        total = _parse_number(match.group(1))
+        items = [(_parse_number(n), _stem(w.split()[-1] if w.split() else w))
+                 for n, w in _BREAKDOWN_ITEM.findall(match.group(2))]
+    except ValueError:
+        return None, True
+    if not items or abs(sum(n for n, _w in items) - total) > 1e-6 * max(total, 1):
+        return None, True
+    name = (fo_name or '').lower()
+    own = {_stem(w) for w in _OWN_OPERATION.findall(comment[:match.start()] + comment[match.end():])}
+    named = [n for n, w in items if w in name]
+    if len(named) != 1:
+        named = [n for n, w in items if w in own]
+    return (named[0] if len(named) == 1 else None), True
+
+
+def extract_fo_passes_from_comment(comment: str, fo_name: str = '') -> float | None:
     """Return explicit FO passes/applications/treatments from an exchange comment."""
     if not isinstance(comment, str):
         return None
+
+    # A total broken down per operation: this operation's share, or nothing.
+    if fo_name:
+        passes, broken_down = passes_from_breakdown(comment, fo_name)
+        if broken_down:
+            return passes
 
     # A sentence this calculator wrote itself already carries the rounded pass
     # count the amount was built from: take it as-is.  It must never be summed
@@ -909,6 +973,20 @@ def plan_total_diesel(df_exchanges: pd.DataFrame, df_ft: pd.DataFrame, has_link_
                                 f"{', '.join(repr(m) for m in missing)} in FO_DIESEL_INTENSITIES, "
                                 f"so the split cannot be computed -- left as it is"))
             continue
+        # No diesel flow in the master data, no share (main writes no row for
+        # it).  Named, the total covers it and is left as it is, as for a
+        # missing kg/ha; otherwise it is split over the rest.
+        no_flow = [fo for fo in intensities if not has_diesel_flow(fo)]
+        if no_flow:
+            listed = ', '.join(repr(fo) for fo in no_flow)
+            if named or len(no_flow) == len(intensities):
+                flags.append((crop, f"total diesel ({', '.join(described)}) covers {listed}, "
+                                    f"whose diesel flow is not in the master data -- left as it is"))
+                continue
+            intensities = {fo: x for fo, x in intensities.items() if fo not in no_flow}
+            flags.append((crop, f"total diesel ({', '.join(described)}): no diesel flow in the "
+                                f"master data for {listed}, so no share for "
+                                f"{'it' if len(no_flow) == 1 else 'them'} (split over the rest)"))
         sum_x = sum(intensities.values())
         converted = (f', converted at {DIESEL_LHV_MJ_PER_KG:g} MJ/kg'
                      if any(d.endswith('MJ') for d in described) else '')
@@ -949,7 +1027,11 @@ def split_part_name(project: str, number: int) -> str:
 
 
 def split_crop_datasets(df_exchanges: pd.DataFrame, df_sheets: dict,
-                        split_dir: str | None = None, project: str | None = None) -> None:
+                        split_dir: str | None = None, project: str | None = None,
+                        stamp=None) -> None:
+    """Write the project's split Excels.  `stamp(sheets)` -> (name, value), when
+    given, is put in each part's document properties as it is written (the
+    re-check's fingerprint of the part as built, split_edits.py)."""
     split_dir = split_dir or SPLIT_OUTPUT_DIR
     # The parts are named after the project ("grass, AR - part 1.xlsx"), so a
     # part opened on its own says whose datasets it holds.  Without one given,
@@ -988,6 +1070,10 @@ def split_crop_datasets(df_exchanges: pd.DataFrame, df_sheets: dict,
                 if sn == 'review' and sd.columns.empty:
                     sd = pd.DataFrame(columns=REVIEW_COLS)
                 sd.to_excel(writer, sheet_name=sn, index=False)
+            if stamp is not None:
+                from openpyxl.packaging.custom import StringProperty
+                name, value = stamp(filtered)
+                writer.book.custom_doc_props.append(StringProperty(name=name, value=value))
         print(f"    Part {i+1}/{num_chunks}: {len(chunk_keys)} activities -> {split_file}")
 
 
@@ -1041,9 +1127,9 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
     fo_comments_stripped = 0
     fo_applications_noted = 0
     matched_fos          = 0
-    master_data_matched  = 0
     recovered_from_diesel_row = 0
-    master_data_missing_names: set[str] = set()
+    no_flow: dict[str, set] = {}    # diesel flow not in the master data -> activities
+    no_flow_stated: list = []       # (activity, FO, figure still in the FO comment)
 
     # Intensities this calculator wrote into diesel rows on an earlier run over
     # the same file.  The FO comments they came from have been cleaned by now,
@@ -1155,7 +1241,7 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
         applied_passes   = None   # pass count the written amount represents
         crop_yield = yield_map.get((crop_name, crop_geo))
         if crop_yield and crop_yield > 0:
-            comment_passes = extract_fo_passes_from_comment(comment)
+            comment_passes = extract_fo_passes_from_comment(comment, fo_name)
             if comment_passes is not None and comment_passes > MAX_PASSES + _PASS_TOL:
                 passes_flagged.append((crop_name, fo_name, comment_passes, 'stated in comment'))
             if comment_passes is not None:
@@ -1191,7 +1277,18 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
                   f"but carries the formula {_formula!r}, which will override it -- "
                   f"update the formula to {applied_passes:g}/yield.")
 
-        case2_share = (case2_plan.get((crop_name, crop_geo)) or {}).get(fo_name)
+        # No diesel flow for this FO in the master data: no diesel row.  The
+        # FO stays, its passes rounded above, and its comment is left alone
+        # -- a diesel figure the provider stated there is kept, not moved.
+        if not has_diesel_flow(fo_name):
+            no_flow.setdefault(diesel_row_name, set()).add(crop_name)
+            if (crop_name, crop_geo, fo_name.lower()) in own_diesel:
+                no_flow_stated.append((
+                    crop_name, fo_name,
+                    (crop_name, crop_geo, diesel_row_name) not in recovered_intensities))
+            continue
+
+        case2_share =(case2_plan.get((crop_name, crop_geo)) or {}).get(fo_name)
         case2_comment = None
         stated_kg = None          # case 1, second form: diesel per kg of product
         intensity = extract_fo_diesel_intensity_from_comment(comment)
@@ -1264,12 +1361,7 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
             'unitName':     'kg',
             'amount':       amount_per_kg,
         }
-        master_data = _diesel_master_data(diesel_row_name)
-        if master_data:
-            master_data_matched += 1
-        else:
-            master_data_missing_names.add(diesel_row_name)
-        new_row.update(master_data)
+        new_row.update(_diesel_master_data(diesel_row_name))
         new_row.update(DIESEL_DQS)
 
         # An intensity read off the FO comment moves to the diesel row: record
@@ -1301,15 +1393,15 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
             if (crop_name, crop_geo, fo_name) in case2_used or amount <= 0:
                 continue
             diesel_row_name = f"diesel used in {fo_name}"
+            # A share recovered from an earlier run's row: the plan of a
+            # fresh split already leaves such a FO out.
+            if not has_diesel_flow(fo_name):
+                no_flow.setdefault(diesel_row_name, set()).add(crop_name)
+                continue
             new_row = {'activityName': crop_name, 'geography': crop_geo,
                        'group': 'FromTechnosphere', 'name': diesel_row_name,
                        'unitName': 'kg', 'amount': amount}
-            master_data = _diesel_master_data(diesel_row_name)
-            if master_data:
-                master_data_matched += 1
-            else:
-                master_data_missing_names.add(diesel_row_name)
-            new_row.update(master_data)
+            new_row.update(_diesel_master_data(diesel_row_name))
             new_row.update(DIESEL_DQS)
             new_row['_comment_intensity'] = None
             new_row['_comment_text'] = text
@@ -1326,9 +1418,21 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
         print(f"   NOTE (diesel stated per kg): '{fo}' implies {per_pass:.3g} kg/ha per pass, "
               f"the table has {table_x:.3g} -- used as given; check the comment  [{crop}]")
     print(f"   Matched FO inputs            : {matched_fos}")
-    print(f"   Master data (intermediateExchangeId) matched : {master_data_matched}")
-    if master_data_missing_names:
-        print(f"   Master data MISSING for      : {sorted(master_data_missing_names)}")
+    if not _MASTER_DATA:
+        print(f"   WARNING: no master data at {MASTER_DATA_LOOKUP_FILE} -- "
+              f"no diesel flow is known, so no diesel row is written.")
+    if no_flow:
+        print(f"   No diesel row -- the diesel flow is not in the master data "
+              f"({os.path.basename(MASTER_DATA_LOOKUP_FILE)}):")
+        for name, crops in sorted(no_flow.items()):
+            print(f"      {name}  ({len(crops)} activit{'y' if len(crops) == 1 else 'ies'})")
+    for crop, fo, in_comment in no_flow_stated:
+        print(f"   WARNING: the provider states the diesel of '{fo}', whose diesel flow is "
+              f"not in the master data -- no diesel row; "
+              + ("the figure stays in the FO comment" if in_comment else
+                 "the figure was on an earlier run's diesel row, now removed "
+                 "(see the deletions log)")
+              + f"  [{crop}]")
     print(f"     - intensity from comments  : {matched_from_comment}")
     print(f"     - intensity recovered from diesel row : {recovered_from_diesel_row}")
     print(f"     - intensity from table     : {matched_from_db}")
@@ -1396,9 +1500,15 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
     if n_removed:
         print(f"   Removed {n_removed} pre-existing diesel row(s) from exchanges.")
         split_mask = df_exchanges.index.isin(case2_remove or [])
+        # Not written again: the master data has no such diesel flow.
+        unknown_mask = existing_diesel_mask & ~split_mask & ~df_exchanges['name'].astype(str).map(
+            lambda n: bool(_diesel_master_data(n.strip())))
         record_deletions(_output_path, 'Agri Diesel', 'exchanges',
-                         df_exchanges[existing_diesel_mask & ~split_mask],
+                         df_exchanges[existing_diesel_mask & ~split_mask & ~unknown_mask],
                          'diesel row replaced by the Agri Diesel calculation')
+        record_deletions(_output_path, 'Agri Diesel', 'exchanges',
+                         df_exchanges[unknown_mask],
+                         'diesel flow not in the master data -- no diesel row for its field operation')
         record_deletions(_output_path, 'Agri Diesel', 'exchanges',
                          df_exchanges[existing_diesel_mask & split_mask],
                          'diesel total replaced by its share per field operation')
