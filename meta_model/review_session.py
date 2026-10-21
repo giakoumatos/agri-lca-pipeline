@@ -4,10 +4,7 @@ The review window's work, without the window.
 Choosing datasets, scanning them, writing the mechanical corrections straight
 away, re-scanning until nothing more can be done automatically, then keeping
 your ticks, edited texts and answers until you save -- all of it lives here,
-so every window onto it behaves the same:
-
-    pipeline/app_server.py     the pipeline app (an HTML page in its own window)
-    meta_model_ui.py           the Tkinter review window (shares the helpers)
+and the window onto it (review_app.py, an HTML page) stays the window only.
 
 ReviewSession holds one review: the datasets chosen, the corrections and
 findings of the last scan, what you ticked, edited and answered, and every

@@ -26,15 +26,21 @@ amounts are offered as the proposed fix ("Water (air / ...) = 0.036 m3"), so
                                                                      15 (Checks)
   water taken or bought      a Water output for it, unless its comment says
                              the product takes it up.  In a livestock
-                             dataset the animals drink it, consumed: only
-                             the water its comment says cleans needs one
-                             -- all of it, or its cleaning share where it
-                             is drinking and cleaning water together 15 (Checks)
+                             dataset the animals drink it, consumed: the
+                             water its comment says cleans needs one, all
+                             of it; water the data do not split (drinking
+                             and cleaning water together, or of no stated
+                             use) releases 17 % to surface water, the rest
+                             consumed -- WFLDB's default (Nemecek et al.
+                             2019, section 3.5.5), computed and written
+                                                                     15 (Checks)
   nitrogen: fertiliser,      Ammonia, Dinitrogen monoxide and Nitrogen oxides
     manure, compost          to air, Nitrate to water.  Nitrogen oxides missing
                              beside a Dinitrogen monoxide: 0.21 x it, the method
                              of ecoinvent's Swiss crops and of these projects
-                             (WFLDB derives it from the N applied instead)
+                             (WFLDB derives it from the N applied instead).
+                             Not in a livestock dataset: the animals' rule
+                             below covers its nitrogen emissions
                                                            11 (Checks) / 21 (agri)
   phosphorus: fertiliser,    Phosphate or Phosphorus to water         11 (Checks)
     manure, compost
@@ -67,8 +73,22 @@ amounts are offered as the proposed fix ("Water (air / ...) = 0.036 m3"), so
                                                                      22 (Checks)
   Carbon dioxide, in air     the carbon of the products and of the biogenic
                              emissions                                11 (Checks)
-  livestock (feed, animals)  Methane, non-fossil, Ammonia and Dinitrogen
-                             monoxide: enteric fermentation and manure
+  livestock (feed, animals)  by the WFLDB guidelines (Nemecek et al. 2019,
+                             v3.5): Methane, non-fossil, Ammonia, Dinitrogen
+                             monoxide and Nitrogen oxides to air, Nitrate to
+                             ground water (section 3.12.2), each missing one
+                             proposed with WFLDB's formula and its section in
+                             the comment.  The enteric methane computed where
+                             the feed intake is known: GE x Ym / 55.65, GE
+                             18.45 MJ per kg feed dry matter, Ym of Tab. 10
+                             (cattle: 6.5 % down to 3.0 % at 90 % cereals and
+                             compound feed), and written; Nitrogen oxides
+                             from the manure's ammonia, WFLDB splitting the
+                             nitrogen volatilised 60 % NH3, 40 % NOx.  The
+                             same calculations check the amounts there,
+                             unless the flow's comment names a newer method
+                             (IPCC 2019, SALCA, Agrammon, a source of 2020
+                             on)                         11 (Checks) / 21 (agri)
 
 Every other input needs no output of its own in the dataset -- seed, field
 operations, transport, electricity, machinery, buildings, potassium (no field
@@ -82,7 +102,9 @@ The amounts the water and nutrient rules compute come from models that are
 not verified: each project chooses its own in config/models/
 emission_models.json.  A project not listed there gets the findings -- an
 input without its outputs, outputs that do not add up -- but no amounts
-computed and nothing corrected automatically.
+computed and nothing corrected automatically.  The livestock rules are the
+exception: they follow one cited method, the WFLDB guidelines, in every
+project, as the CO2 of urea follows IPCC 2006.
 """
 
 import collections
@@ -90,7 +112,6 @@ import json
 import os
 import re
 
-import pandas as pd
 
 from meta_spec import find_yield, format_yield
 from skill_checks import _number, _text, master_data, OWN_PRODUCTS
@@ -123,21 +144,27 @@ KIND_OCCUPATION = 'land occupation without transformation'
 KIND_LAND_TYPE = 'land transformed to another use than it occupies'
 KIND_CO2_UPTAKE = 'CO2 uptake differs from the carbon in the products'
 KIND_LIVESTOCK = 'livestock without enteric and manure emissions'
+KIND_ENTERIC = 'livestock without its enteric methane emission'
+KIND_LIVESTOCK_CALC = 'livestock emission off the WFLDB calculation'
+KIND_LIVESTOCK_WATER = 'livestock water without its release'
 
 # Answered with exchange amounts, one "Name (compartment / subcompartment) =
 # amount unit" per line -- the correct values the finding reports, offered as
 # its proposed fix (meta_model_new.answer_amounts).
 AMOUNT_KINDS = (KIND_IRRIGATION, KIND_IRRIGATION_BALANCE, KIND_IRRIGATION_TECHNIQUE, KIND_NITROGEN, KIND_PHOSPHORUS,
                 KIND_NUTRIENT_MODEL, KIND_FOSSIL_CO2, KIND_PESTICIDE, KIND_LAND_BALANCE, KIND_LAND_PAIR,
-                KIND_CO2_UPTAKE)
+                KIND_CO2_UPTAKE, KIND_LIVESTOCK, KIND_ENTERIC, KIND_LIVESTOCK_CALC, KIND_LIVESTOCK_WATER)
 # The correct values are each dataset's own, so each dataset answers for itself.
 DATASET_SPECIFIC_KINDS = AMOUNT_KINDS + (KIND_WATER,)
 # Every kind whose typed answer is read as rows -- never as a new name for the
 # input the finding is filed under.  (A land use, KIND_LAND_TYPE, is a name.)
-ANSWER_KINDS = AMOUNT_KINDS + (KIND_WATER, KIND_METALS, KIND_PACKAGING, KIND_OCCUPATION,
-                               KIND_LIVESTOCK)
+ANSWER_KINDS = AMOUNT_KINDS + (KIND_WATER, KIND_METALS, KIND_PACKAGING, KIND_OCCUPATION)
 
 PLACEHOLDER = '«amount»'
+
+# The livestock rules' method, cited in every flow they write or propose: the
+# newest WFLDB guidelines.
+WFLDB = 'Nemecek et al. 2019, WFLDB guidelines v3.5'
 
 # ── The project's emission models ───────────────────────────────────────────
 # Irrigation efficiencies and the water balance, the technique of a crop, the
@@ -145,13 +172,10 @@ PLACEHOLDER = '«amount»'
 # show: models chosen per project (config/models/emission_models.json), never
 # fixed here.
 _SETTINGS_CACHE: list = [None, {}]          # [the file's mtime, {project: models}]
-SETTINGS_OVERRIDES: dict = {}               # {project: models} set by the tests
 
 
 def emission_settings(project) -> dict:
     """The emission models `project` uses -- {} when it uses none."""
-    if project in SETTINGS_OVERRIDES:
-        return SETTINGS_OVERRIDES[project]
     from config_new_datasets import EMISSION_MODELS_FILE
     try:
         stamp = os.path.getmtime(EMISSION_MODELS_FILE)
@@ -191,8 +215,14 @@ _ABSORBED_RE = re.compile(r'absorb|incorporat|taken up by|into the product|in th
 # Water a livestock input's comment says cleans the stable, the milking
 # equipment, the animals -- and says the animals drink.
 _CLEANING_RE = re.compile(r'clean|\bwash|\brins|\bflush|hygien|disinfect', re.I)
-_DRINKING_RE = re.compile(r'drink|\bwatering\b|livestock water|for (?:the )?(?:animals|herd|livestock)',
-                          re.I)
+_DRINKING_RE = re.compile(r'drink|\bwatering\b|livestock water'
+                          r"|for (?:the )?(?:animals|herd|livestock)\b(?!['’]s)", re.I)   # not "for the herd's year"
+# Water a livestock input's comment says is consumed: the data's own fate of it.
+_CONSUMED_RE = re.compile(r'\bconsum', re.I)
+# The share of the water animal production uses (drinking and cleaning) that
+# is released where no data say: WFLDB, after Shaffer (2008); the rest, 83 %,
+# is consumed.
+LIVESTOCK_WATER_RELEASED = 0.17
 _WATER_TOLERANCE = 0.02
 _TECHNIQUE_TOLERANCE = 0.02      # of the irrigation, to air
 
@@ -272,9 +302,64 @@ _MACHINERY_RE = re.compile(r'tractor|machine|equipment|implement|building|shed|g
 _PLANTING_INPUT_RE = re.compile(r'orchard|seedling|sapling|planting|vine\b|tree|nursery', re.I)
 
 # ── Livestock ───────────────────────────────────────────────────────────────
+# By the WFLDB guidelines (WFLDB above), their factors IPCC 2006 Tier 2.
 _FEED_RE = re.compile(r'\bfeed\b|\bsilage\b|\bhay\b|\bfodder\b|\bconcentrate\b|\bforage\b', re.I)
-LIVESTOCK_EMISSIONS = (('Methane, non-fossil', 'air'), ('Ammonia', 'air'),
-                       ('Dinitrogen monoxide', 'air'))
+_AIR = ('air', 'non-urban air or from high stacks')
+# The emissions of animal production (section 3.12.2).
+LIVESTOCK_EMISSIONS = (('Methane, non-fossil', *_AIR), ('Ammonia', *_AIR),
+                       ('Dinitrogen monoxide', *_AIR), ('Nitrogen oxides', *_AIR),
+                       ('Nitrate', 'water', 'ground-'))
+# WFLDB's figures for each animal, the first whose words the activity or its
+# product has: Ym, the share of the gross energy intake lost as enteric
+# methane (Tab. 10); Bo, the m3 CH4 a kg of the manure's volatile solids gives
+# (Tab. 11); kg N per kg of the manure's dry matter (Tab. 9); kg N2O-N per kg
+# N left on pasture (IPCC 2006, Tab. 11.1; section 3.9.5.2).  None: WFLDB has
+# no value for it.
+_ANIMALS = (
+    ('lambs', r'\blambs?\b', 0.045, 0.19, 0.034, 0.01),
+    ('sheep', r'\bsheep\b|\bewes?\b|\bwool\b|\bmutton\b', 0.065, None, 0.034, 0.01),
+    ('goats', r'\bgoats?\b|\bcashmere\b', 0.065, None, None, 0.01),
+    ('pigs', r'\bpigs?\b|\bswine\b|\bsows?\b|\bpiglets?\b|\bhogs?\b|\bpork\b', 0.006, 0.45, 0.070, 0.02),
+    ('laying hens', r'\blaying hens?\b|\beggs?\b', 0.0016, 0.39, 0.073, 0.02),
+    ('turkeys', r'\bturkeys?\b', 0.0016, 0.36, 0.055, 0.02),
+    ('broilers', r'\bbroilers?\b|\bchickens?\b', 0.0016, 0.36, 0.055, 0.02),
+    ('poultry', r'\bpoultry\b|\bducks?\b|\bgeese\b|\bhens?\b', 0.0016, None, None, 0.02),
+    ('horses', r'\bhorses?\b', 0.025, None, None, 0.01),
+    ('dairy cows', r'^(?=.*\b(?:cows?|cattle|dairy)\b).*\b(?:dairy|milk)\b', 0.065, 0.24, 0.045, 0.02),
+    ('cattle', r'\bcattle\b|\bcows?\b|\bcalf\b|\bcalves\b|\bheifers?\b|\bsteers?\b|\bbulls?\b|'
+               r'\bsuckler\b|\bbeef\b|\boxen\b|\bveal\b', 0.065, 0.18, 0.045, 0.02),
+)
+_ISIC_ANIMALS = {'0141': 'cattle', '0142': 'horses', '0145': 'pigs', '0146': 'poultry'}
+# Cattle: Ym linearised from 6.5 % on no concentrate to 3.0 % on 90 % or more
+# (Fig. 6), concentrate being "cereals and compounds".
+YM_CATTLE, YM_FEEDLOT, FULL_CONCENTRATE = 0.065, 0.03, 0.9
+GE_PER_KG_DM = 18.45                # MJ per kg feed dry matter (IPCC 2006)
+CH4_MJ_PER_KG = 55.65
+# Feed, by its Master Data CPC: crops (01, not seed for sowing), grain mill
+# products (231), oil-cake and oilseed meals (2191, 2192), animal feed
+# preparations (233); concentrate, WFLDB's cereals and compounds: 011, 231, 233.
+_FEED_CPC_RE = re.compile(r'^(?:01(?!94)|231|219[12]|233)')
+_CONCENTRATE_CPC_RE = re.compile(r'^(?:011|231|233)')
+_GRAZING_RE = re.compile(r'graz|pasture|meadow|grassland|rangeland|nomadic|transhuman', re.I)
+_GRAZED_FEED_RE = re.compile(r'\bgrass\b|\bpasture\b|\bgrazed\b|\bherbage\b', re.I)
+_HOUSED_RE = re.compile(r'\bhous|\bstable|\bbarn|feedlot|confine|indoor|\bsheds?\b|\bstall|slurry'
+                        r'|deep litter', re.I)
+_NO_LEACHING_RE = re.compile(r'\bno\s+(?:nitrogen\s+|nitrate\s+|N\s+)?leaching\b'
+                             r'|\bleach\w*\b[^.;]{0,40}?\b(?:is|are|=)\s*(?:zero|nil|0)(?![\d.,])'
+                             r'|frac_?leach\w*\s*=\s*0(?![\d.,])', re.I)
+# A method newer than WFLDB v3.5, or the data's own model, named in a flow's
+# comment -- IPCC 2019, SALCA, Agrammon, Tier 3, a source of 2020 on: its
+# amount is not checked against WFLDB (the newer guideline wins).
+_NEWER_METHOD_RE = re.compile(r'IPCC[\s,(]*2019|2019 refinement|\bSALCA\b|\bAgrammon\b|\btier\s*3\b', re.I)
+_NEWER_SOURCE_RE = re.compile(r'(?:\bet al\.?|\b[A-Z][A-Za-z&-]+)\s*[,(]?\s*20(?:2\d|[3-9]\d)\b(?![.,]\d)')
+# The nitrogen volatilised from manure: 60 % as NH3, 40 % as NOx (sections
+# 3.9.3.2 and 3.9.4, after EEA 2016); NOx from fertiliser N, 0.012 kg NOx-N
+# per kg N; NOx reported as NO2.
+NOX_N_PER_NH3_N = 0.40 / 0.60
+NOX_N_PER_FERTILISER_N = 0.012
+NO2_PER_N = 46.0 / 14.0
+# Fertiliser N below this share of the NH3-N: the ammonia is the manure's.
+_FERTILISER_SHARE = 0.05
 
 
 def _fmt(value) -> str:
@@ -614,28 +699,41 @@ def water(act, report, prefix, settings=None, livestock=False):
 
     # Water taken from nature or bought, other than the irrigation: the Water
     # outputs beyond the irrigation's are its own.  The animals of a livestock
-    # dataset drink theirs -- consumed, no output; only the water its comment
-    # says cleans leaves again.  Drinking and cleaning water in one input: its
-    # cleaning share, which only the data give, needs an output.
+    # dataset drink theirs -- consumed, no output -- and the water its comment
+    # says cleans leaves again.  Water the data do not split, drinking and
+    # cleaning water in one input or water of no stated use, releases WFLDB's
+    # default share where the dataset gives no Water output: the data say
+    # nothing of its release.
     beyond = max(0.0, out - irrigated)
+    released = proposed = 0.0
     if livestock:
-        cleaning = [r for r in taken if _CLEANING_RE.search(r['comment'])]
-        shared = [r for r in cleaning if _DRINKING_RE.search(r['comment'])]
-        taken = [r for r in cleaning if r not in shared]
+        def says(pattern, r):
+            return bool(pattern.search(r['comment']))
+        cleaning = [r for r in taken if says(_CLEANING_RE, r) and not says(_DRINKING_RE, r)]
+        unsplit = [r for r in taken if r not in cleaning
+                   and (says(_CLEANING_RE, r) or not (says(_DRINKING_RE, r) or says(_CONSUMED_RE, r)))]
+        used = sum(_m3(r) or 0.0 for r in unsplit)
+        released = used * LIVESTOCK_WATER_RELEASED
+        if released and beyond <= released * _WATER_TOLERANCE:
+            proposed = released
+            names = '; '.join(f"{r['name']} {_fmt(r['amount'])} {r['unit']}" for r in unsplit)
+            report(prefix + unsplit[0]['name'], 'no Water output for the water the animals use',
+                   f'Water (water / surface water) = {_fmt(released)} m3',
+                   KIND_LIVESTOCK_WATER, 'WARNING',
+                   f'The activity takes in {names} and gives no Water output: nothing says how '
+                   f'much of the water the animals use (drinking and cleaning) leaves the farm '
+                   f'again. Where no data are given, WFLDB releases 17 % of it and counts 83 % as '
+                   f'consumed ({WFLDB}, section 3.5.5, after Shaffer 2008).',
+                   ROW_WATER, activity=act.name,
+                   proposal=line('Water', *WATER_SURFACE, released, 'm3',
+                                 f'Water the animals use (drinking and cleaning) released: '
+                                 f'{_fmt(used)} m3 x 17 % = {_fmt(released)} m3 per {product}, the '
+                                 f'WFLDB default where no data are given (after Shaffer 2008); '
+                                 f'the other 83 % is consumed ({WFLDB}, section 3.5.5).'))
+        taken = cleaning
         other = sum(_m3(r) or 0.0 for r in taken)
-        if shared and beyond <= other * (1 + _WATER_TOLERANCE):
-            names = '; '.join(f"{r['name']} {_fmt(r['amount'])} {r['unit']}" for r in shared)
-            report(prefix + shared[0]['name'],
-                   'no Water output for the cleaning share of the drinking and cleaning water',
-                   'Water outputs for the cleaning water', KIND_WATER, 'WARNING',
-                   f'The activity takes in {names}, drinking and cleaning water together by its '
-                   f'comment. The animals consume the drinking water, so it has no output, but the '
-                   f'cleaning water leaves the stable again: add a Water output to air for what '
-                   f'evaporates and to water for what drains away. How much of it is cleaning water '
-                   f'the comment does not say: it has to come from the data.',
-                   ROW_WATER, activity=act.name)
-    if other > 0 and beyond < other * (1 - _WATER_TOLERANCE):
-        deficit = other - beyond
+    if other > 0 and beyond + proposed < (other + released) * (1 - _WATER_TOLERANCE):
+        deficit = other + released - beyond - proposed
         names = '; '.join(f"{r['name']} {_fmt(r['amount'])} {r['unit']}" for r in taken)
         # Water for spraying the chemicals: to air, where the project's
         # models say what is sprayed evaporates.
@@ -650,7 +748,7 @@ def water(act, report, prefix, settings=None, livestock=False):
                KIND_WATER, 'WARNING',
                f'The activity takes in {names}'
                + (', cleaning water by its comment -- not drunk by the animals,' if livestock else '')
-               + (f' besides the irrigation' if irrigated else '')
+               + (' besides the irrigation' if irrigated else '')
                + ' and ' + (f'its Water outputs beyond the irrigation\'s add up to {_fmt(beyond)} m3'
                             if irrigated else
                             f'its Water outputs add up to {_fmt(out)} m3' if out else
@@ -902,9 +1000,12 @@ def _model_line(m, with_model_comment=True, organic=False) -> str:
     return line(name, compartment, sub, PLACEHOLDER if value is None else value, 'kg', said)
 
 
-def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None):
+def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None, animals=False):
     """`model`: the factors the project's own datasets show (nutrient_model);
-    `settings`: its emission models, for what the datasets do not show."""
+    `settings`: its emission models, for what the datasets do not show.
+    `animals`: the activity keeps animals -- its nitrogen emissions are the
+    manure's as much as the fertiliser's, and livestock() checks them by
+    WFLDB, never with a crop's factors."""
     nmodel = (settings or {}).get('nutrients') or {}
     nox_per_n2o = nmodel.get('nox_per_n2o')
     product = act.unit_of_product()
@@ -934,7 +1035,7 @@ def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None)
                 f'its comment.' if unknown else '')
 
     # Nitrogen
-    nitrogen = act.inputs(lambda r: _carrier(r, _NITROGEN_RE, 'n'))
+    nitrogen = [] if animals else act.inputs(lambda r: _carrier(r, _NITROGEN_RE, 'n'))
     if nitrogen:
         # Missing: neither a row nor said to be zero (with its reason) in the dataset.
         missing = [(n, c, s) for n, c, s in N_EMISSIONS
@@ -971,7 +1072,8 @@ def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None)
                     expected.append(f'{name}: {nox_per_n2o:g} x Dinitrogen monoxide')
                 else:
                     expected.append(f'{name}: from an emission model (ammonia: EMEP/EEA; '
-                                    f'nitrate: SQCB-NO3, as WFLDB)' if name in ('Ammonia', 'Nitrate')
+                                    f'nitrate: SALCA-NO3 or SQCB-NO3, as WFLDB: {WFLDB}, '
+                                    f'sections 3.9.3 and 3.9.7)' if name in ('Ammonia', 'Nitrate')
                                     else name)
             report(prefix + 'nitrogen inputs', 'missing: ' + ', '.join(n for n, _c, _s in missing),
                    '\n'.join(expected), KIND_NITROGEN, 'BLOCKING',
@@ -999,8 +1101,8 @@ def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None)
                f'Phosphorus is applied ({"; ".join(r["name"] for r in phosphorus)}) and part of '
                f'it reaches water by leaching, run-off and erosion. '
                + (computed if p_modelled else
-                  'Fill each «amount» from the model used (SALCA-P, as WFLDB) and name it in the '
-                  'comment.')
+                  f'Fill each «amount» from the model used (SALCA-P, as WFLDB: {WFLDB}, section '
+                  f'3.9.8) and name it in the comment.')
                + assumed(own_p, applied_p, 'phosphorus', 'P2O5') + content_wanted(p_unknown, 'phosphorus'),
                ROW_BALANCE, proposal='\n'.join(_model_line(m, organic=bool(p_org or p_unknown))
                                                for m in p_modelled) or '\n'.join(
@@ -1038,7 +1140,7 @@ def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None)
                KIND_METALS, 'WARNING',
                f'{"; ".join(r["name"] for r in carriers)} carry heavy metals onto the field, '
                f'part of which stays in the soil and part reaches water (SALCA heavy metals, '
-               f'as WFLDB).', ROW_BALANCE, activity=act.name)
+               f'as WFLDB: {WFLDB}, section 3.9.9).', ROW_BALANCE, activity=act.name)
 
 
 def _carbon_content(row, md_props):
@@ -1251,7 +1353,7 @@ def transformation_lines(act, occupation, md_elem, yield_of=stated_yield) -> tup
     return [line(name, 'natural resource', 'land', f'{area:.9g}', 'm2', why) for name in names], ''
 
 
-def land(act, report, prefix, md_elem, yield_of=stated_yield):
+def land(act, report, prefix, md_elem, yield_of=stated_yield, livestock=False):
     def area(rows, units):
         total = 0.0
         for r in rows:
@@ -1329,6 +1431,18 @@ def land(act, report, prefix, md_elem, yield_of=stated_yield):
                                        'land', a_to, 'm2',
                                        'Equal to the land transformed to (checklist 22).'),
                activity=act.name)
+    elif occupation and not t_from and not t_to and livestock:
+        # A herd has no yield per hectare (livestock related checks, row 2):
+        # its land is the herd's, per kg of what it produces, and so is what
+        # it transforms -- from the use before to the one it is used for.
+        report(prefix + occupation[0]['name'], 'no land transformation',
+               'Transformation, from and Transformation, to of the land the herd uses',
+               KIND_OCCUPATION, 'WARNING',
+               'The herd occupies land but has no land transformation. A herd has no yield per '
+               'hectare: the land it transforms follows from the land it uses and the use before '
+               'it, per kg of the reference product (the herd\'s land divided by its production), '
+               'from that use and to the one occupied (checklist 22).',
+               ROW_LAND, activity=act.name)
     elif occupation and not t_from and not t_to:
         # The checklist's FO calculations: an annual crop transforms the
         # hectare once per harvest, a perennial one once per plantation --
@@ -1405,20 +1519,340 @@ def carbon_uptake(act, report, prefix):
            f'are not counted.', ROW_BALANCE, proposal=proposal, activity=act.name)
 
 
-def livestock(act, report, prefix):
-    # Animals: they eat feed, or the activity is animal farming (ISIC 014x).  A
-    # grass crop named for the cattle that graze it is neither.
+def _pct(share) -> str:
+    return f'{share * 100:.3g} %'
+
+
+def _animal(act):
+    """WFLDB's figures for the animals of an activity (_ANIMALS), or None."""
+    product = next((r['name'] for r in act.rows if r['group'] == 'ReferenceProduct'), '')
+    text = f'{act.name or _text(act.meta.get("activityName"))} {product}'.lower()
+    for entry in _ANIMALS:
+        if re.search(entry[1], text):
+            return entry
+    isic = re.search(r'\b(014\d)', _text(act.meta.get('ISIC')))
+    label = _ISIC_ANIMALS.get(isic.group(1)) if isic else None
+    return next((e for e in _ANIMALS if e[0] == label), None)
+
+
+def _grazes(act) -> bool:
+    """The animals graze: land occupied for it, or the activity says so."""
+    return any(r['group'] == 'FromEnvironment' and r['low'].startswith('occupation')
+               and _GRAZING_RE.search(r['low']) for r in act.rows) \
+        or bool(_GRAZING_RE.search(act.name or _text(act.meta.get('activityName'))))
+
+
+def _housed(act) -> bool:
+    """The manure is stored: the activity houses the animals, or has manure to give."""
+    return bool(_HOUSED_RE.search(act.text())) or any(
+        'manure' in r['low'] and (r['group'] == 'ByProduct' or r['amount'] < 0) for r in act.rows)
+
+
+def _cpc(row, md_inter) -> str:
+    return _text((md_inter.get(row['name']) or {}).get('cpc'))
+
+
+def feed_intake(act, md_props, md_inter) -> dict:
+    """The animals' gross energy intake (GE) per unit of the product, from the
+    dataset alone: {'ge': MJ, or None; 'how': its calculation, or why there is
+    none; 'concentrate': the share of cereals and compound feed in the dry
+    matter, or None}.  From an "energy feed, gross" input, or from the feed
+    inputs' dry matter (Master Data's) x 18.45 MJ per kg (section 3.9.6.1) --
+    only where the feed inputs are the whole intake: not of animals grazing
+    grass that is no input."""
+    feed, energy = [], []
+    for r in act.inputs(lambda r: r['amount'] > 0):
+        if r['low'].startswith('energy feed'):
+            energy.append(r)
+        elif 'for sowing' in r['low'] or (re.search(r'\bseeds?\b', r['low'])
+                                          and not re.search(r'meal|cake|expeller', r['low'])):
+            continue
+        elif _FEED_CPC_RE.match(_cpc(r, md_inter)) or (not _cpc(r, md_inter) and _FEED_RE.search(r['low'])):
+            feed.append(r)
+    none = {'ge': None, 'concentrate': None}
+    if energy and feed:
+        return {**none, 'how': f'it takes in both "energy feed, gross" and feed '
+                               f'({", ".join(r["name"] for r in feed)}), so which of them is the '
+                               f'intake is not derivable'}
+    if energy:
+        if any(r['unit'] != 'MJ' for r in energy):
+            return {**none, 'how': '"energy feed, gross" is not given in MJ'}
+        ge = sum(r['amount'] for r in energy)
+        return {'ge': ge, 'concentrate': None, 'how': f'the {_fmt(ge)} MJ of "energy feed, gross" '
+                                                      f'it takes in'}
+    if not feed:
+        return {**none, 'how': 'no feed is an input'}
+    if _grazes(act) and not any(_GRAZED_FEED_RE.search(r['low']) for r in feed):
+        return {**none, 'how': 'the animals graze, and the grass they eat is no input, so the feed '
+                               'inputs are not their whole intake'}
+    dry, concentrate, parts, unknown = 0.0, 0.0, [], []
+    for r in feed:
+        props = md_props.get(r['name']) or {}
+        dm, wet = (_number((props.get(p) or {}).get('amount')) for p in ('dry mass', 'wet mass'))
+        if r['unit'] != 'kg' or not dm or not wet:
+            unknown.append(r['name'])
+            continue
+        dry += r['amount'] * dm / wet
+        if _CONCENTRATE_CPC_RE.match(_cpc(r, md_inter)):
+            concentrate += r['amount'] * dm / wet
+        parts.append(f'{r["name"]}, {dm / wet:.0%} dry matter')
+    if unknown:
+        return {**none, 'how': f'Master Data gives no dry mass of {", ".join(unknown)}'}
+    ge = dry * GE_PER_KG_DM
+    return {'ge': ge, 'concentrate': concentrate / dry,
+            'how': f'{_fmt(dry)} kg feed dry matter x 18.45 MJ per kg = {_fmt(ge)} MJ, the dry '
+                   f'matter as Master Data gives it ({"; ".join(parts)})'}
+
+
+def _ym(animal, act, intake) -> tuple:
+    """(Ym, how WFLDB gives it) for the animals (Tab. 10, Fig. 6)."""
+    label, ym = animal[0], animal[2]
+    if label not in ('cattle', 'dairy cows'):
+        return ym, f'{_pct(ym)} for {label}'
+    share = intake.get('concentrate')
+    if share is not None:
+        ym = YM_CATTLE - (YM_CATTLE - YM_FEEDLOT) * min(share, FULL_CONCENTRATE) / FULL_CONCENTRATE
+        return ym, (f'{_pct(ym)} for cattle with {share:.0%} cereals and compound feed in the '
+                    f'dry matter, linearised from 6.5 % to 3.0 % at 90 % or more (Fig. 6)')
+    if 'feedlot' in (act.name or _text(act.meta.get('activityName'))).lower():
+        return YM_FEEDLOT, '3.0 % for feedlot cattle'
+    return YM_CATTLE, '6.5 % for cattle not fed in a feedlot'
+
+
+def _newer_method(rows) -> bool:
+    """A row's comment names a method newer than WFLDB, or the data's own."""
+    return any(_NEWER_METHOD_RE.search(r['comment']) or _NEWER_SOURCE_RE.search(r['comment'])
+               for r in rows)
+
+
+def _manure_formulas(animal, grazing, housed, fertiliser_n) -> dict:
+    """{flow: WFLDB's formula for it, with its section} -- for the manure
+    stored, on pasture, or both where the dataset says neither or both."""
+    label = animal[0] if animal else 'animals'
+    bo, n_dm, prp = (animal[3], animal[4], animal[5]) if animal else (None, None, None)
+    stored, pasture = housed or not grazing, grazing or not housed
+
+    def where(store, field):
+        return '; '.join(p for p, on in ((f'the manure stored: {store}', stored),
+                                         (f'the manure on pasture: {field}', pasture)) if on)
+    excreted = (f'N excreted: the manure dry matter x {n_dm:g} kg N per kg ({label}, Tab. 9)' if n_dm
+                else f'N excreted: the manure dry matter x its N content (Tab. 9 has none for {label})')
+    fertiliser = fertiliser_n > 0
+    return {
+        'Methane, non-fossil': (
+            'manure management: VS x Bo x 0.67 x MCF, the volatile solids excreted VS from the gross '
+            'energy intake GE (GE x (1 - digestibility) + 0.04 GE, x (1 - ash) / 18.45; urinary '
+            'energy 0.02 GE for pigs or rations of 85 % grain, ash 0.08 for cattle), '
+            + (f'Bo {bo:g} m3 CH4 per kg VS for {label} (Tab. 11)' if bo else
+               f'Bo of the {label} (Tab. 11 has none: IPCC 2006, Tab. 10A)')
+            + ', MCF of the manure system and climate (Tab. 12'
+            + ('; on pasture 1.0 %, 1.5 % or 2.0 % in a cool, temperate or warm climate' if pasture else '')
+            + f') ({WFLDB}, section 3.9.6.2).'),
+        'Ammonia': (
+            'Ammonia from the N the animals excrete, '
+            + where('0.60 x FracGasMS kg NH3-N per kg N (IPCC 2006, Tab. 10.22)',
+                    '0.072 kg NH3-N per kg N (0.12 per kg TAN, TAN 0.6 of the N)')
+            + f', x 17/14. {excreted} ({WFLDB}, section 3.9.3.2).'
+            + (f' The fertiliser N applied: EMEP/EEA 2016 Tier 2, by the soil pH ({WFLDB}, section '
+               f'3.9.3.1, Tab. 8).' if fertiliser else '')),
+        'Dinitrogen monoxide': (
+            'Dinitrogen monoxide, direct: '
+            + where('the N excreted x EF3 of the manure system (IPCC 2006, Tab. 10.21)',
+                    f'{prp:g} kg N2O-N per kg N excreted (IPCC 2006, Tab. 11.1)' if prp else
+                    'the N excreted x EF3PRP (IPCC 2006, Tab. 11.1)')
+            + '; induced: 0.01 kg N2O-N per kg NH3-N and NOx-N, 0.0075 per kg NO3-N; x 44/28. '
+            + f'{excreted} ({WFLDB}, section 3.9.5.2).'
+            + (f' The fertiliser N applied: 0.01 kg N2O-N per kg N, IPCC 2006 Tier 1 ({WFLDB}, '
+               f'section 3.9.5.1).' if fertiliser else '')),
+        'Nitrogen oxides': (
+            'Nitrogen oxides from the N the animals excrete, '
+            + where('0.40 x FracGasMS kg NOx-N per kg N (IPCC 2006, Tab. 10.22)',
+                    '0.048 kg NOx-N per kg N (0.08 per kg TAN, TAN 0.6 of the N)')
+            + f', x 46/14, as NO2. {excreted} ({WFLDB}, section 3.9.4).'
+            + (' The fertiliser N applied: 0.012 kg NOx-N per kg N, less its NH3-N.' if fertiliser else '')),
+        'Nitrate': (
+            'Nitrate leached from the N the animals excrete, '
+            + where('the leached fraction of FAO 2010 (Tab. A2.4) in the 20 % (temperate) or 40 % '
+                    '(tropical) of cases with excess water',
+                    'FracLEACH 0.30 of the N (IPCC 2006, Tab. 11.3), none in a dry climate')
+            + f', x 62/14. {excreted} ({WFLDB}, section 3.9.5.2).'
+            + (f' The fertiliser N applied: SALCA-NO3 in Europe, SQCB-NO3 elsewhere ({WFLDB}, '
+               f'section 3.9.7).' if fertiliser else '')),
+    }
+
+
+def livestock(act, report, prefix, md_props=None, md_inter=None) -> bool:
+    """The animals' emissions by WFLDB (Nemecek et al. 2019, v3.5): each
+    missing one proposed with WFLDB's formula and section in its comment --
+    the enteric methane computed where the feed intake is known, the nitrogen
+    oxides from the manure's ammonia -- and the amounts there checked with
+    the same calculations, unless their comment names a newer method.  True
+    where the activity keeps animals: they eat feed, or it is animal farming
+    (ISIC 014x).  A grass crop named for the cattle that graze it does not."""
+    md_props, md_inter = md_props or {}, md_inter or {}
     feed = act.inputs(lambda r: bool(_FEED_RE.search(r['low'])) and 'seed' not in r['low'])
     if not feed and not re.search(r'\b014\d', _text(act.meta.get('ISIC'))):
-        return
-    missing = [name for name, compartment in LIVESTOCK_EMISSIONS
-               if not act.emissions(name, compartment)]
+        return False
+    animal = _animal(act)
+    label = animal[0] if animal else 'animals'
+    product = act.unit_of_product()
+    intake = feed_intake(act, md_props, md_inter)
+    ym, ym_how = _ym(animal, act, intake) if animal else (None, '')
+    enteric = intake['ge'] * ym / CH4_MJ_PER_KG if intake['ge'] and ym else None
+    # The fertiliser N of the fodder: its N where Master Data gives the
+    # content; at most the input's mass where it does not (urea has none).
+    n_min, n_org, n_unknown = nutrient_applied(act, md_props, 'n')
+    fertiliser_n = n_min + n_org
+    at_most = fertiliser_n + sum(r['amount'] if r['unit'] == 'kg' else float('inf')
+                                 for r in act.inputs(lambda r: r['name'] in n_unknown))
+    formulas = _manure_formulas(animal, _grazes(act), _housed(act), at_most)
+    methane = act.emissions('Methane, non-fossil', 'air')
+    nh3, nox = act.emissions('Ammonia', 'air'), act.emissions('Nitrogen oxides', 'air')
+    enteric_line = line('Methane, non-fossil', *_AIR, enteric, 'kg',
+                        f'Enteric fermentation of the {label}: {_fmt(intake["ge"])} MJ x {_pct(ym)} '
+                        f'/ 55.65 MJ per kg CH4 = {_fmt(enteric)} kg per {product}. Gross energy '
+                        f'intake: {intake["how"]}. Ym: {ym_how} ({WFLDB}, section 3.9.6.1, '
+                        f'Tab. 10).') if enteric else ''
+
+    # The nitrogen oxides the manure's ammonia gives: 40 % of the N
+    # volatilised to its 60 % -- where the fertiliser N is too little to
+    # matter, so the ammonia is the manure's.
+    nh3_n = sum(r['amount'] for r in nh3) * NH3_N
+    nox_a = nox_b = nh3_b = None
+    if nh3_n and at_most <= _FERTILISER_SHARE * nh3_n:
+        nox_a = (nh3_n * NOX_N_PER_NH3_N + fertiliser_n * NOX_N_PER_FERTILISER_N) * NO2_PER_N
+        nh3_b = sum(r['amount'] for r in nh3) * 0.60
+        nox_b = (nh3_n * 0.40 + fertiliser_n * NOX_N_PER_FERTILISER_N) * NO2_PER_N
+    fertiliser = (f' + {_fmt(fertiliser_n)} kg fertiliser N x 0.012' if fertiliser_n else '')
+    split = f'({WFLDB}, sections 3.9.3.2 and 3.9.4, after EEA 2016)'
+    nox_line = line('Nitrogen oxides', *_AIR, nox_a, 'kg',
+                    'The nitrogen volatilised from the manure, 60 % as NH3 and 40 % as NOx: '
+                    + (f'({_fmt(nh3_n)} kg NH3-N x 0.4 / 0.6{fertiliser}) x 46 / 14 = {_fmt(nox_a)} kg'
+                       if fertiliser_n else
+                       f'{_fmt(nh3_n)} kg NH3-N in the ammonia x 0.4 / 0.6 x 46 / 14 = {_fmt(nox_a)} kg')
+                    + f' as NO2 per {product} {split}.') if nox_a else ''
+
+    # The enteric methane, missing: computed and written.
+    if not methane and enteric and not act.said_zero('Methane, non-fossil'):
+        report(prefix + 'Methane, non-fossil', 'no methane', f'{_fmt(enteric)} kg', KIND_ENTERIC,
+               'WARNING',
+               f'The {label} emit methane from enteric fermentation. Computed from their feed '
+               f'intake as WFLDB does, GE x Ym / 55.65: {_fmt(enteric)} kg per {product} '
+               f'({WFLDB}, section 3.9.6.1, Tab. 10). The methane of the manure is still to add.',
+               ROW_NITROGEN, proposal=enteric_line, activity=act.name)
+
+    # The flows missing, each with WFLDB's formula -- the methane of an
+    # activity whose only methane is the enteric fermentation's too.
+    texts = [r['comment'] for r in act.rows] + [_text(act.meta.get(c)) for c in (
+        'generalComment', 'technologyComment', 'includedActivitiesEnd')]
+    enteric_rows = [r for r in methane if 'enteric' in r['comment'].lower()
+                    and 'manure' not in r['comment'].lower()]
+    # (No figure of the enteric fermentation's in a total's comment: the
+    # comment checks would read it as the amount, a little off.)
+    missing, lines, notes = [], [], []
+    for name, compartment, sub in LIVESTOCK_EMISSIONS:
+        if name == 'Methane, non-fossil' and methane and len(enteric_rows) == len(methane):
+            missing.append(f'{name} (manure management)')
+            lines.append(line(name, compartment, sub, PLACEHOLDER, 'kg',
+                              'Enteric fermentation, as the dataset has it, and ' + formulas[name]))
+            notes.append(f' The dataset\'s methane, {_fmt(sum(r["amount"] for r in methane))} kg, '
+                         f'is the enteric fermentation\'s alone: the manure\'s is to add to it, in '
+                         f'the one row.')
+            continue
+        if act.emissions(name, compartment) or act.said_zero(name) or (
+                name == 'Nitrate' and any(_NO_LEACHING_RE.search(t) for t in texts if t)):
+            continue
+        missing.append(name)
+        if name == 'Methane, non-fossil':
+            enteric_how = (f'Enteric fermentation, as computed from the feed ({WFLDB}, section '
+                           f'3.9.6.1)' if enteric else
+                           'Enteric fermentation: GE x Ym / 55.65, GE the gross energy intake '
+                           '(18.45 MJ per kg feed dry matter), Ym '
+                           + (f'{_pct(ym)} for {label}' if ym else 'of the animals')
+                           + f' ({WFLDB}, section 3.9.6.1, Tab. 10)')
+            lines.append(line(name, compartment, sub, PLACEHOLDER, 'kg',
+                              f'{enteric_how}; and {formulas[name]}'))
+        elif name == 'Nitrogen oxides' and nox_line:
+            lines.append(nox_line)
+        else:
+            lines.append(line(name, compartment, sub, PLACEHOLDER, 'kg', formulas[name]))
     if missing:
         report(prefix + 'livestock emissions', 'missing: ' + ', '.join(missing),
-               ', '.join(f'{name} to air' for name in missing), KIND_LIVESTOCK, 'WARNING',
-               'Animals emit methane (enteric fermentation, manure management) and the manure '
-               'ammonia and nitrous oxide, whether it is stored or left on the pasture '
-               '(livestock methodology section 6).', ROW_NITROGEN, activity=act.name)
+               ', '.join(f'{m} to {"ground water" if m == "Nitrate" else "air"}' for m in missing),
+               KIND_LIVESTOCK, 'WARNING',
+               f'Animals emit methane (enteric fermentation, manure management) and their manure '
+               f'ammonia, nitrous oxide, nitrogen oxides and nitrate, whether it is stored or left '
+               f'on the pasture ({WFLDB}, section 3.12.2). Each missing flow is proposed with '
+               f'WFLDB\'s formula and section in its comment'
+               + ('; the nitrogen oxides computed from the dataset\'s ammonia'
+                  if 'Nitrogen oxides' in missing and nox_line else '')
+               + ': fill each «amount» from the herd\'s data (feed intake, N excreted, manure '
+                 'management, climate).'
+               + (f' The enteric methane is not computed: {intake["how"]}.'
+                  if 'Methane, non-fossil' in missing and not enteric else
+                  f' The enteric fermentation, computed from the feed, is {_fmt(enteric)} kg: the '
+                  f'methane is it and the manure\'s together.'
+                  if 'Methane, non-fossil' in missing else '')
+               + ''.join(notes),
+               ROW_NITROGEN, proposal='\n'.join(lines), activity=act.name)
+
+    # The calculations checked: the enteric methane against the feed intake,
+    # the nitrogen oxides against the ammonia -- unless a newer method is named.
+    if enteric and methane and not _newer_method(methane):
+        if enteric_rows:
+            now = sum(r['amount'] for r in enteric_rows)
+            if abs(now / enteric - 1) > _MODEL_OFF:
+                report(prefix + 'Methane, non-fossil', f'{_fmt(now)} kg (enteric fermentation)',
+                       f'{_fmt(enteric)} kg', KIND_LIVESTOCK_CALC, 'WARNING',
+                       f'Computed from the feed intake as WFLDB does, GE x Ym / 55.65, the enteric '
+                       f'fermentation of the {label} is {_fmt(enteric)} kg CH4 per {product} '
+                       f'({WFLDB}, section 3.9.6.1, Tab. 10); the dataset has {_fmt(now)} kg '
+                       f'({now / enteric:.3g} times it). Gross energy intake: {intake["how"]}. '
+                       f'Ym: {ym_how}. Correct the amount, or name the method it was computed '
+                       f'with in its comment.', ROW_NITROGEN,
+                       proposal=enteric_line if len(methane) == 1 else '', activity=act.name)
+        elif sum(r['amount'] for r in methane) < enteric * (1 - _MODEL_OFF):
+            now = sum(r['amount'] for r in methane)
+            report(prefix + 'Methane, non-fossil', f'{_fmt(now)} kg', f'at least {_fmt(enteric)} kg',
+                   KIND_LIVESTOCK_CALC, 'WARNING',
+                   f'The dataset\'s methane, {_fmt(now)} kg per {product}, is less than the enteric '
+                   f'fermentation alone: computed from the feed intake as WFLDB does, GE x Ym / '
+                   f'55.65, it is {_fmt(enteric)} kg ({WFLDB}, section 3.9.6.1, Tab. 10). Gross '
+                   f'energy intake: {intake["how"]}. Ym: {ym_how}. Correct the amount, or name the '
+                   f'method it was computed with in its comment.', ROW_NITROGEN, activity=act.name)
+    if nox and nox_a and not _newer_method(nox):
+        now = sum(r['amount'] for r in nox)
+        if abs(now / nox_a - 1) > _MODEL_OFF:
+            options = []
+            if len(nox) == 1:
+                options.append(('The ammonia is the 60 % of the N volatilised: NOx from it', nox_line))
+            if len(nox) == 1 and len(nh3) == 1:
+                options.append((
+                    'The ammonia stands for all the N volatilised: split it 60 % NH3, 40 % NOx',
+                    '; '.join((
+                        line('Ammonia', *_AIR, nh3_b, 'kg',
+                             f'60 % of the N volatilised from the manure, as NH3: the '
+                             f'{_fmt(nh3[0]["amount"])} kg of ammonia it stood for x 0.6 = '
+                             f'{_fmt(nh3_b)} kg {split}.'),
+                        line('Nitrogen oxides', *_AIR, nox_b, 'kg',
+                             '40 % of the N volatilised from the manure, as NOx: '
+                             + (f'({_fmt(nh3_n)} kg N x 0.4{fertiliser}) x 46 / 14' if fertiliser_n
+                                else f'{_fmt(nh3_n)} kg N x 0.4 x 46 / 14')
+                             + f' = {_fmt(nox_b)} kg as NO2 {split}.')))))
+            report(prefix + 'Nitrogen oxides', f'{_fmt(now)} kg', f'{_fmt(nox_a)} kg',
+                   KIND_LIVESTOCK_CALC, 'WARNING',
+                   f'WFLDB splits the nitrogen volatilised from manure 60 % as NH3 and 40 % as NOx '
+                   f'{split}: with the dataset\'s {_fmt(sum(r["amount"] for r in nh3))} kg of '
+                   f'ammonia ({_fmt(nh3_n)} kg N), the nitrogen oxides are {_fmt(nox_a)} kg as NO2 '
+                   f'per {product}, and the dataset has {_fmt(now)} kg ({now / nox_a:.3g} times '
+                   f'it). Where its ammonia stands for all the nitrogen volatilised (NH3 and NOx '
+                   f'together), the split gives {_fmt(nh3_b)} kg of ammonia and {_fmt(nox_b)} kg '
+                   f'of nitrogen oxides instead.'
+                   + (' A crop\'s ratio to the N2O is no animal\'s.' if any(
+                       re.search(r'dinitrogen monoxide|\bN2O\b', r['comment'], re.I) for r in nox) else ''),
+                   ROW_NITROGEN, proposal=nox_line if len(nox) == 1 else '',
+                   options=tuple(options), activity=act.name)
+    return True
 
 
 # ── Running them ────────────────────────────────────────────────────────────
@@ -1466,17 +1900,18 @@ def check(sheets: dict, report, prefix: str, livestock_dataset: bool = False,
     (it takes the activity the finding is for, so an answer reaches it);
     `model` is the project's nutrient_model(), `settings` its emission models
     (emission_settings) -- without them every rule still reports, but
-    computes no amount from a model."""
+    computes no amount from a model -- but the livestock rules, WFLDB's in
+    every project."""
     index = master_data()
     md_elem, md_props = index.get('elementary', {}), index.get('properties', {})
+    md_inter = index.get('intermediate', {})
     for act in activities(sheets):
         known = frozenset(known_pesticides)
-        if livestock_dataset:
-            livestock(act, report, prefix)
+        animals = livestock_dataset and livestock(act, report, prefix, md_props, md_inter)
         water(act, report, prefix, settings, livestock_dataset)
-        nutrients(act, report, prefix, md_elem, md_props, model, settings)
+        nutrients(act, report, prefix, md_elem, md_props, model, settings, animals)
         fossil_carbon(act, report, prefix, md_props)
         pesticides(act, report, prefix, md_elem, known)
         packaging(act, report, prefix, known)
-        land(act, report, prefix, md_elem)
+        land(act, report, prefix, md_elem, livestock=livestock_dataset)
         carbon_uptake(act, report, prefix)

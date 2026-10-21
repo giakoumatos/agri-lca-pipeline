@@ -57,7 +57,6 @@ INTERNAL_KINDS = (KIND_REPEATED, KIND_GARBLED, KIND_FULL_STOP, KIND_SPELLING)
 
 ROW_FIGURES = '69 (Checks)'                  # the amount justified in the comment
 ROW_COMMENT = '75 (Checks) / 16 (agri)'      # the comment explains the amount
-ROW_PROPERTY_COMMENT = '99 (Checks)'
 ROW_SOURCE = '57 (Checks) / 80 (Checks)'     # the literature source cited
 
 CELL_PREFIX = 'comment cell:'
@@ -82,7 +81,6 @@ META_TEXT_COLUMNS = ('includedActivitiesStart', 'includedActivitiesEnd', 'genera
 COMMENT_COLUMNS = {'exchanges': ('comment', 'uncertainty comment', 'PV_comment'),
                    'properties': ('comment',),
                    'parameters': ('comment',)}
-_OWN_PRODUCTS = ('ReferenceProduct', 'ByProduct')
 
 
 def _text(value) -> str:

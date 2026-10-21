@@ -249,7 +249,7 @@ def check_nomenclature(parsed):
                                f"({'/'.join(PRODUCTION_SYSTEM_TERMS)})")
 
         if not any(term in axis_text for term in WATER_REGIME_TERMS):
-            name_issues.append(f"missing mandatory water regime axis (irrigated/non-irrigated/rainfed)")
+            name_issues.append("missing mandatory water regime axis (irrigated/non-irrigated/rainfed)")
 
     # The training system is NOT mandatory.  Whether an orchard is single-cone
     # or poli-cone cannot be inferred from the crop, and a name is not wrong

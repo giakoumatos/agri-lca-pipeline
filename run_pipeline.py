@@ -38,7 +38,6 @@ import sys
 # Python's compiled caches in one folder (.venv/pycache), not a __pycache__
 # beside every code folder.
 sys.pycache_prefix = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.venv', 'pycache')
-from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, 'pipeline'))
@@ -89,7 +88,6 @@ def main() -> int:
         print("Chooser closed without running. Exiting.")
         return 0
     project, files, mode = chosen
-    started = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     if mode == 'recheck':
         # The chooser's Re-check button: the output workbooks as they stand,
         # checked again without recalculating (recheck.py).
@@ -116,8 +114,8 @@ def main() -> int:
         print("  Opening the review window...")
         sys.stdout.flush()
         sys.path.insert(0, META_MODEL_DIR)
-        from meta_model_ui import show_ui
-        show_ui(project=project, filenames=files, history_since=started)
+        from review_app import show_review
+        show_review(project=project, filenames=files)
     return code
 
 

@@ -2,13 +2,12 @@
 The review, as an HTML window: what the meta model corrected, what needs you,
 and the checks -- the review page of every project.
 
-    meta_model_ui.show_ui(project, filenames)    # how the pipeline opens it
+    review_app.show_review(project, filenames)    # how the pipeline opens it
 
 Choosing the datasets and running the models stay where they were (the
-chooser and the VS Code terminal); this window opens when the run ends,
-exactly where the Tkinter review window used to.  HTML_REVIEW = False in
-the config, or --tk on the command line, brings that window back; it is
-also the fallback when this one cannot open.
+chooser and the VS Code terminal); this window opens when the run ends.
+Where no window can open at all, the review workbook is the review: its
+path is printed.
 
   Review   the review window's work (review_session.py): the corrections
            written automatically, what needs you -- one entry per distinct
@@ -63,12 +62,7 @@ _TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
 
 
 class AppUnavailable(Exception):
-    """The window could not open -- the caller falls back to Tkinter."""
-
-
-def wanted() -> bool:
-    """Whether the review should open as this HTML window."""
-    return getattr(cfg, 'HTML_REVIEW', True) and '--tk' not in sys.argv
+    """The window could not open."""
 
 
 # ── The output, kept for the Activity panel ─────────────────────────────────
@@ -632,19 +626,27 @@ def launch_review(project: str | None = None, filenames=None, history: bool = Fa
             print(f'  The review is open in your browser: {url}')
             app.wait_until_closed()
             shown = True
-        if not shown and mode == 'none':          # tests: the caller drives the page
-            print(f'  The review is at {url}')
-            app.wait_until_closed()
-            shown = True
         app.finish()
         if not shown:
-            # (the scan already started has finished: the Tkinter window
-            # that takes over does not scan beside it)
             raise AppUnavailable('no window could be opened')
     finally:
         sys.stdout, sys.stderr = saved
         server.shutdown()
     return 0
+
+
+def show_review(project: str | None = None, filenames=None) -> None:
+    """The review window, opened on `project`/`filenames` and scanned, with
+    every correction already made to these datasets -- how the pipeline, the
+    re-check and the meta model open it.  Where no window can open, the
+    review workbook is the review: its path is printed."""
+    try:
+        launch_review(project, filenames, history=bool(project))
+    except AppUnavailable as exc:
+        import review_html
+        print(f'  The review window could not open ({exc}).')
+        if project:
+            print(f'  The review is in {review_html.workbook_path(project)}')
 
 
 if __name__ == '__main__':

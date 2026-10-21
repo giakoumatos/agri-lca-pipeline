@@ -271,11 +271,6 @@ def read_spold(spold_file: str) -> dict[str, pd.DataFrame]:
         sat_raw = _sg(act_obj, 'specialActivityType', '')
         tl_raw  = _sg(tech,    'technologyLevel',     '') if tech is not None else ''
 
-        def _tc(obj, attr):
-            """Get first text from a TextAndImage-style attribute."""
-            v = _sg(obj, attr, '')
-            return _join(v)
-
         geo_comment  = ''
         if geo_obj is not None:
             geo_comments = _sg(geo_obj, 'comments', [])

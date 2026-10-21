@@ -844,7 +844,7 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
             _log_inconsistency('isic_classification', act_name, geography,
                                 name=isic, fallback_id=cls_id, note='not in known ISIC lookup')
         xml += f'      <classification classificationId="{cls_id}">\n'
-        xml += f'        <classificationSystem xml:lang="en">ISIC rev.4 ecoinvent</classificationSystem>\n'
+        xml += '        <classificationSystem xml:lang="en">ISIC rev.4 ecoinvent</classificationSystem>\n'
         xml += f'        <classificationValue xml:lang="en">{_esc(isic)}</classificationValue>\n'
         xml += '      </classification>\n'
 

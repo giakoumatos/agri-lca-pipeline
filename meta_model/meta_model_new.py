@@ -66,7 +66,6 @@ import collections
 import contextlib
 import io
 import time
-from datetime import datetime
 
 import pandas as pd
 
@@ -157,24 +156,6 @@ class Finding:
         # the data provider once it is sent to them; empty keeps it internal.
         self.origin        = origin
         self.request       = request
-
-    def as_row(self) -> dict:
-        def clip(v, n=300):
-            s = '' if v is None else str(v)
-            return s if len(s) <= n else s[:n] + ' ...'
-        return {
-            'project':       self.project,
-            'dataset':       self.dataset,
-            'activityName':  self.activity,
-            'column':        self.column,
-            'checklist_row': self.checklist_row,
-            'issue':         self.kind,
-            'severity':      self.severity,
-            'action':        'fixed' if self.fixed else 'review',
-            'found':         clip(self.found),
-            'expected':      clip(self.expected),
-            'note':          self.note,
-        }
 
 
 # ── activityName ──────────────────────────────────────────────────────────────
@@ -1030,8 +1011,10 @@ def transformation_from_yield(sheets: dict, dataset: str, project: str, applied:
         if kind == input_outputs.KIND_OCCUPATION and proposal:
             proposed.append((column, expected, proposal, activity))
     md_elem = input_outputs.master_data().get('elementary', {})
+    import skill_checks
+    livestock = skill_checks.is_livestock(sheets)         # a herd: no yield to compute it from
     for act in input_outputs.activities(sheets):
-        input_outputs.land(act, report, EXCHANGE_PREFIX, md_elem, _land_yield)
+        input_outputs.land(act, report, EXCHANGE_PREFIX, md_elem, _land_yield, livestock=livestock)
     meta = sheets.get('meta')
     several = meta is not None and len(meta) > 1
     findings = []
@@ -1138,8 +1121,11 @@ def nutrient_emissions_from_model(sheets: dict, dataset: str, project: str, appl
                proposal='', options=(), activity=None):
         if kind in kinds and proposal:
             proposed.append((column, found, expected, kind, note, proposal, activity))
-    input_outputs.check(sheets, report, EXCHANGE_PREFIX, False, frozenset(),
-                        project_nutrient_model(project), settings)
+    # A livestock dataset as such: its nitrogen emissions are the animals',
+    # never set with a crop's factors.
+    import skill_checks
+    input_outputs.check(sheets, report, EXCHANGE_PREFIX, skill_checks.is_livestock(sheets),
+                        frozenset(), project_nutrient_model(project), settings)
     meta = sheets.get('meta')
     several = meta is not None and len(meta) > 1
     findings = []
@@ -1165,6 +1151,53 @@ def nutrient_emissions_from_model(sheets: dict, dataset: str, project: str, appl
         findings.append(Finding(dataset, activity or '', column, found, '\n'.join(lines), kind, True,
                                 'WARNING', 'Computed as the other datasets of the project compute '
                                 'theirs. ' + note, '11 (Checks) / 21 (agri)', project, '\n'.join(lines)))
+    return findings
+
+
+# Outputs a dataset's own inputs settle by a cited method: the fossil CO2 of
+# the urea, lime and fuels applied (IPCC 2006), a pesticide's emission where
+# no pesticide model gives one (ecoinvent's default: all of it to
+# agricultural soil), the animals' enteric methane from their feed intake and
+# the water they use released where no data say (WFLDB guidelines v3.5).  A
+# value computed in full is no question for anyone: applied in every project,
+# unless set to apply = no.  (input_outputs is imported below: its kinds are
+# read when the step runs.)
+COMPUTED_KINDS = ('KIND_FOSSIL_CO2', 'KIND_PESTICIDE', 'KIND_ENTERIC', 'KIND_LIVESTOCK_WATER')
+
+
+def computed_outputs(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """The review's computed proposals of COMPUTED_KINDS, written into the
+    dataset: each a finding fixed, logged in Changes Applied."""
+    import skill_checks
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'group'} <= set(exchanges.columns):
+        return []
+    proposed = []
+    kinds = tuple(getattr(input_outputs, k) for k in COMPUTED_KINDS)
+
+    def report(column, found, expected, kind, severity, note, row='', fixed=False,
+               proposal='', options=(), activity=None):
+        if kind in kinds and proposal and input_outputs.PLACEHOLDER not in proposal:
+            proposed.append((column, found, kind, note, proposal, activity))
+    input_outputs.check(sheets, report, EXCHANGE_PREFIX, skill_checks.is_livestock(sheets),
+                        skill_checks._pesticide_set(), project_nutrient_model(project),
+                        input_outputs.emission_settings(project))
+    meta = sheets.get('meta')
+    several = meta is not None and len(meta) > 1
+    findings = []
+    for column, found, kind, note, proposal, activity in proposed:
+        where = dataset + (ACTIVITY_SEP + activity if activity and several else '')
+        key = f'{project}||{where}|{column}|{kind}'
+        if _fix_rejected(key):
+            continue
+        ok, description = answer_amounts(sheets, column[len(EXCHANGE_PREFIX):], proposal,
+                                         activity or '', kind)
+        if not ok:
+            continue
+        applied[key] = (description, dataset)
+        findings.append(Finding(dataset, activity or '', column, found, proposal, kind, True,
+                                'WARNING', 'Computed from the dataset\'s own inputs. ' + note,
+                                '', project, proposal))
     return findings
 
 
@@ -1953,6 +1986,61 @@ def _blank(value) -> bool:
         or str(value).strip().lower() in ('', 'nan', 'none')
 
 
+# ── The herd, in place of the yield ─────────────────────────────────────────
+# A herd has no yield per hectare (the review checklist's livestock related
+# checks, row 2): a livestock dataset's general comment states the herd
+# instead (meta_spec.HERD_FACTS), each fact asked for on its own so that its
+# answer is one figure.  The figures are not derivable from the dataset: its
+# amounts per kg are what they are divided into.
+HERD_KINDS = {'size': 'herd size not stated', 'production': 'herd production not stated',
+              'years': 'years of production not stated'}
+HERD_FACT_OF_KIND = {kind: fact for fact, kind in HERD_KINDS.items()}
+HERD_ROWS = {'size': '3 (livestock)', 'production': '4 (livestock)', 'years': '5 (livestock)'}
+HERD_WHY = {
+    'size': ('A herd has no yield per hectare: its inputs and emissions per kg are the herd\'s yearly '
+             'totals divided by its production, so the herd is stated -- first the number of animals '
+             'in it, by category where it has them (breeding females, breeding males, young '
+             'animals). Type the number of animals.'),
+    'production': ('The herd\'s yearly production of the reference product is what its yearly '
+                   'inputs and emissions are divided by to give them per {unit} of {product}. Type '
+                   'the {unit} of {product} the herd produces a year.'),
+    'years': ('Meat is the reference product, so the total years of production are stated. Type the '
+              'years.'),
+}
+
+
+def reference_of(exchanges, activity: str) -> tuple:
+    """(name, unit) of an activity's reference product; ('', '') if none."""
+    if exchanges is None or exchanges.empty or 'group' not in exchanges.columns:
+        return '', ''
+    rows = exchanges[exchanges['group'].astype(str).str.strip() == 'ReferenceProduct']
+    if 'activityName' in rows.columns and rows['activityName'].notna().any():
+        mine = rows[rows['activityName'].map(lambda v: spec.same_activity_name(v, activity))]
+        rows = mine if not mine.empty else rows
+    if rows.empty:
+        return '', ''
+    first = rows.iloc[0]
+    return (_text_value(first.get('name')), _text_value(first.get('unitName')))
+
+
+def _text_value(value) -> str:
+    return '' if _blank(value) else str(value).strip()
+
+
+def herd_findings(row, text: str, exchanges=None) -> list:
+    """[(fact, kind, expected line, why, checklist row)] of the herd facts a
+    livestock dataset's general comment does not state: the herd size and
+    its production always, the years of production where meat is the
+    reference product."""
+    product, unit = reference_of(exchanges, str(row.get('activityName') or '').strip())
+    facts = ['size', 'production'] + (['years'] if spec.is_meat_product(product) else [])
+    unit, product = unit or 'kg', product or 'the reference product'
+    return [(fact, HERD_KINDS[fact],
+             spec.HERD_TEMPLATES[fact].format(value='«number»', unit=unit, product=product),
+             HERD_WHY[fact].format(unit=unit, product=product), HERD_ROWS[fact])
+            for fact in facts if spec.herd_fact(text, fact) is None]
+
+
 def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                      profile: dict | None = None, project: str = '',
                      exchanges=None, settled: dict | None = None,
@@ -1974,6 +2062,9 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
     # Whether plant protection products are used at all: the locked
     # pesticide-emission sentence is only true of a dataset that uses them.
     pesticides = uses_pesticides(row, exchanges)
+    import skill_checks
+    # A herd states the herd, not a yield (livestock related checks, rows 2-5).
+    livestock = skill_checks.is_livestock({'meta': pd.DataFrame([row])})
 
     def note(column, found, expected, kind, fixed=False,
              severity='WARNING', detail='', checklist_row='', proposal='',
@@ -2258,10 +2349,16 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
 
         tidied = spec.canonical_column_text(column, found, pesticides)
 
+        # A herd has no yield: its comment states the herd, each fact not
+        # stated asked for (the figures are never invented).
+        if column == 'generalComment' and livestock:
+            for _fact, kind, line, why, checklist_row in herd_findings(row, tidy_text(found),
+                                                                        exchanges):
+                note(column, '(not stated)', line, kind, False, 'BLOCKING', why, checklist_row)
         # The yield line is a locked format, checked before the wording is
         # compared so the template sees the canonical line.  The figure itself
         # is never invented: a comment without one is BLOCKING.
-        if column == 'generalComment':
+        elif column == 'generalComment':
             _, yield_status, yield_detail = spec.apply_yield_format(tidy_text(found))
             if yield_status == 'missing':
                 # The figure is not invented -- but it need not be asked for
@@ -3179,7 +3276,7 @@ def answer_lasts(key: str) -> bool:
         return route[0] != 'record'
     return (kind in AMOUNT_ANSWER_KINDS or kind in PROPERTY_ANSWER_KINDS
             or kind == UNIT_ANSWER_KIND or 'yield' in kind.lower()
-            or kind in REUSABLE_KINDS)
+            or kind in HERD_FACT_OF_KIND or kind in REUSABLE_KINDS)
 
 
 _AMOUNT_RE = r'[-+]?\d[\d.,]*(?:[eE][-+]?\d+)?'
@@ -3540,6 +3637,17 @@ def apply_fix(sheets: dict, finding_column: str, kind: str, value: str,
         if answer in _ZERO_KEEP_ANSWERS:
             return True, 'zero-amount exchanges kept'
         return False, f'{value!r}: answer drop or keep'
+
+    fact = HERD_FACT_OF_KIND.get(kind)
+    if fact:
+        number = spec.parse_number_loose(value)
+        if number is None or number <= 0:
+            return False, f'{value!r} is not a number'
+        product, unit = reference_of(sheets.get('exchanges'), str(meta.loc[row, 'activityName'])
+                                     if 'activityName' in meta.columns else activity)
+        _set_cell(meta, 'generalComment', spec.set_herd_line(
+            meta.loc[row, 'generalComment'], fact, number, unit, product), row)
+        return True, f'{spec.herd_line(fact, number, unit, product)} stated'
 
     if 'yield' in kind.lower():
         if spec.format_yield(value) is None:
@@ -5465,7 +5573,6 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     # The answers that last, kept in the project's review workbook, under the
     # ones being applied now: every run applies them again (a full one starts
     # from the input), and a scan shows the dataset as answered.
-    typed = set(answers or {})
     try:
         import review_workbook
         kept = ({k: v for k, v in review_workbook.key_answers(project).items() if answer_lasts(k)}
@@ -5475,6 +5582,14 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     # Typed afresh: not a kept answer, or another value than the kept one.
     fresh = {k for k, v in (answers or {}).items()
              if k not in kept or str(kept[k]).strip() != str(v).strip()}
+    # Still to apply: those, and a kept answer to a finding the review still
+    # shows.  A kept answer whose finding has left the review was applied
+    # before (the answers read for a run hold the kept ones too).
+    try:
+        still_open = review_workbook.open_keys(project) if project else set()
+    except Exception:
+        still_open = set()
+    pending = fresh | (set(kept) & still_open)
     answers = {**kept, **(answers or {})}
     settled = settled_answers(answers, project, dataset)
     findings: list[Finding] = []
@@ -5549,9 +5664,9 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
             # Recorded -- and so written and logged -- only when it changed
             # the dataset: a kept answer it already reads as is not a
             # correction, run after run.
-            if key in typed or _sheets_fingerprint(sheets) != before:
+            if key in pending or _sheets_fingerprint(sheets) != before:
                 applied[key] = (description, dataset)
-        elif key in kept and key not in typed:
+        elif key in kept and key not in pending:
             continue    # a kept answer whose flow or text is no longer there: done before
         else:
             findings.append(Finding(dataset, '', column, value, '',
@@ -5670,6 +5785,9 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     # The nitrogen and phosphorus emissions as the project's other datasets
     # compute theirs, before the checks look for them.
     findings.extend(nutrient_emissions_from_model(sheets, dataset, project, applied))
+    # What the inputs settle by a cited method -- the CO2 of urea, lime and
+    # fuels, a pesticide's default emission -- computed and written.
+    findings.extend(computed_outputs(sheets, dataset, project, applied))
 
     import skill_checks
     findings.extend(skill_checks.run(
@@ -5737,6 +5855,7 @@ def project_nutrient_model(project: str) -> dict:
     cached = _NUTRIENT_MODELS.get(project)
     if cached and cached[1] == paths and time.time() - cached[0] < _NUTRIENT_MODEL_AGE:
         return cached[2]
+    import skill_checks
     activities = []
     for path in paths:
         try:
@@ -5745,11 +5864,16 @@ def project_nutrient_model(project: str) -> dict:
             continue
         if 'name' not in frame.columns or 'group' not in frame.columns:
             continue
+        # The crops' factors only: an animal's emissions are its manure's.
+        try:
+            if skill_checks.is_livestock({'meta': pd.read_excel(path, sheet_name='meta')}):
+                continue
+        except Exception:
+            pass
         names = (frame['activityName'].map(input_outputs._text) if 'activityName' in frame.columns
                  else pd.Series('', index=frame.index))
         for name, rows in frame.groupby(names, sort=False):
             activities.append(input_outputs._Activity(name, rows, None, {}))
-    import skill_checks
     model = input_outputs.nutrient_model(activities, skill_checks.master_data().get('properties', {}))
     _NUTRIENT_MODELS[project] = (time.time(), paths, model)
     return model
@@ -5832,8 +5956,8 @@ def report_downstream_stale(project: str, changed_paths: list) -> None:
     print()
     print(f"  {len(changed_paths)} workbook(s) of {project!r} were corrected, "
           f"and their .spold files rewritten.  Still out of date:")
-    print(f"    the split Excel")
-    print(f"  Rebuild it with the diesel step, or check with:")
+    print("    the split Excel")
+    print("  Rebuild it with the diesel step, or check with:")
     print(f"    python verify_output.py --project \"{project}\" --fix")
 
 
@@ -5887,7 +6011,7 @@ def write_project_review(project: str, findings: list, corrections: list = (),
                                         applied, answers)
 
 
-# ── Library API (used by meta_model_ui.py) ──────────────────────────────────
+# ── Library API (used by the review window) ─────────────────────────────────
 
 def list_projects() -> list:
     """Project folders under output/, newest first."""
@@ -6158,10 +6282,10 @@ def main() -> int:
         print('Opening the review window...')
         sys.stdout.flush()
 
-        # Hand the choice to the review UI, which is where corrections get
-        # ticked; it opens already scanned on exactly these datasets.
-        from meta_model_ui import show_ui as review
-        review(project=picked['project'], filenames=picked.get('files'))
+        # Hand the choice to the review window, which is where corrections
+        # get answered; it opens already scanned on exactly these datasets.
+        from review_app import show_review
+        show_review(project=picked['project'], filenames=picked.get('files'))
         return 0
     # Nothing is saved unless asked for: a plain run PROPOSES.
     #

@@ -73,10 +73,6 @@ _NUMERIC = {'amount', 'productionVolumeAmount', 'meanValue', 'mu', 'variance',
             'standardDeviation95', 'mode', 'shape', 'scale'}
 
 
-def _q(tag: str) -> str:
-    return f'{{{_NS}}}{tag}'
-
-
 def _local(el) -> str:
     return etree.QName(el).localname if isinstance(el.tag, str) else ''
 

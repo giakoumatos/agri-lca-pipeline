@@ -130,15 +130,6 @@
       "justMyCode": true
     },
     {
-      "name": "Meta Model — review window only",
-      "type": "debugpy",
-      "request": "launch",
-      "program": "${workspaceFolder}/meta_model/meta_model_ui.py",
-      "console": "integratedTerminal",
-      "cwd": "${workspaceFolder}",
-      "justMyCode": true
-    },
-    {
       "name": "Meta profile — induce for a project",
       "type": "debugpy",
       "request": "launch",

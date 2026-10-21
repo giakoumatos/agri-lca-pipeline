@@ -156,7 +156,7 @@ def load_checklist_text(checklist_path):
     """{(sheet, row): (area, check_text)} read live from the template."""
     out = {}
     wb = load_workbook(checklist_path, data_only=True)
-    for sheet in ("Checks", "agri related checks"):
+    for sheet in ("Checks", "agri related checks", "livestock related checks"):
         if sheet not in wb.sheetnames:
             continue
         ws = wb[sheet]

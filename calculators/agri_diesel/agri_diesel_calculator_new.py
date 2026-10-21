@@ -1110,7 +1110,7 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
     if geo_map:
         print(f"   FO geography overrides: {len(geo_map)} entry(ies) from {FO_GEO_MAPPING_FILE}")
     else:
-        print(f"   No FO geography overrides (auto-selection will be used).")
+        print("   No FO geography overrides (auto-selection will be used).")
 
     # ── 3. Identify FromTechnosphere FO inputs and compute diesel rows ─────────
     print("\n3. Computing diesel rows from field-operation inputs...")
@@ -1578,8 +1578,8 @@ if __name__ == "__main__":
         _imap  = load_fo_diesel_intensities()
         _sdir_final = None
         for _project, _filename in _batch:
-            _stem  = _pl.Path(_filename).stem
-            _f     = os.path.join(_BASE, 'output', _project, _stem + '.xlsx')
+            _file_stem = _pl.Path(_filename).stem
+            _f     = os.path.join(_BASE, 'output', _project, _file_stem + '.xlsx')
             _sdir  = os.path.join(_BASE, 'output', _project, 'crop_datasets_new')
             _sdir_final = _sdir  # last sdir (same for all files in one project)
             print(f'\n--- {_filename} ---')
@@ -1630,8 +1630,8 @@ if __name__ == "__main__":
                             or _name.startswith('master_data')
                             or _name.endswith('_new_output.xlsx')):
                         continue
-                    _stem = os.path.splitext(_name)[0].lower()
-                    if _built and _stem not in _built:
+                    _file_stem = os.path.splitext(_name)[0].lower()
+                    if _built and _file_stem not in _built:
                         print(f'  Not from an input dataset, left out of the '
                               f'split: {_name}')
                         continue

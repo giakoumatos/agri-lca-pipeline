@@ -767,8 +767,8 @@ def main(tool_data=None, _input_path=None, _output_path=None):
             print(f"  NOTE: '{_name}' ({_amount:.4g} kg) is applied with no emission "
                   f"of its own, but '{_alias}' in the same activity emits exactly "
                   f"that mass --")
-            print(f"        taken as the same application under another name, so "
-                  f"nothing is generated (it would double it).")
+            print("        taken as the same application under another name, so "
+                  "nothing is generated (it would double it).")
         print()
 
     if not df_pest_rows.empty or _to_generate:

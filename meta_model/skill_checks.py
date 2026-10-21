@@ -394,13 +394,18 @@ def _number(value):
 
 
 def is_livestock(sheets: dict) -> bool:
-    """A livestock dataset: ISIC division 014x, or an animal in the name."""
+    """A livestock dataset: ISIC class 014x (animal production), or -- with no
+    ISIC saying otherwise -- an animal in the name.  A crop's ISIC (011x-013x)
+    keeps it a crop whatever animal its name has: grass grazed by cattle is
+    grass, with a yield per hectare."""
     meta = sheets.get('meta')
     if meta is None or meta.empty:
         return False
     isic = ' '.join(_text(v) for v in meta.get('ISIC', pd.Series(dtype=object)))
     if re.search(r'\b014\d', isic):
         return True
+    if re.search(r'\b01[1-3]\d', isic):
+        return False
     names = ' '.join(_text(v).lower() for v in meta.get('activityName', pd.Series(dtype=object)))
     return any(re.search(rf'\b{w}\b', names) for w in LIVESTOCK_WORDS)
 
@@ -592,7 +597,7 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
     common = collections.Counter(valid).most_common(1)[0][0] if valid else None
     for name, wrong in bad_scores.items():
         report(exchange_prefix + name, ', '.join(sorted(wrong)),
-               'scores 1 to 5' + (f' -- the activity\'s other exchanges score '
+               'scores 1 to 5' + (' -- the activity\'s other exchanges score '
                                   + ', '.join(f'{p}={s}' for p, s in zip(PEDIGREE, common))
                                   if common else ''),
                'pedigree score outside 1-5', 'BLOCKING',

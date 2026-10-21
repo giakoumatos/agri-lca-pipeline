@@ -60,7 +60,8 @@ from openpyxl.utils import get_column_letter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 from config_new_datasets import CHECKLIST_FILE           # config/review/
-CHECKLIST_SHEETS = (('Checks', 'Checks'), ('agri related checks', 'agri'))
+CHECKLIST_SHEETS = (('Checks', 'Checks'), ('agri related checks', 'agri'),
+                    ('livestock related checks', 'livestock'))
 
 ACTION_SHEET = 'Action_list'
 CORRECTIONS_SHEET = 'Corrections'
@@ -91,6 +92,8 @@ MODEL_CHECKED_ROWS = (
     '35-38 (Checks)', '42 (Checks)', '45-46 (Checks)', '18 (agri)', '20 (agri)',
     # the cross-field checks (meta_model_new.cross_field_checks)
     '9 (Checks) / 5 (agri)', '85 (Checks)', '48 (Checks)',
+    # a herd states the herd, not a yield (meta_model_new.herd_findings)
+    '2 (livestock)', '3 (livestock)', '4 (livestock)', '5 (livestock)',
 )
 from skill_checks import CHECKED_ROWS as _SKILL_ROWS     # the ported skill checks
 import input_outputs                                      # every input with its outputs
@@ -104,6 +107,8 @@ MODEL_CHECKED_ROWS = tuple(dict.fromkeys(MODEL_CHECKED_ROWS + _SKILL_ROWS
 # dataset it affects.
 DATASET_SPECIFIC_KINDS = (
     'yield line missing',
+    # each herd its own size, production and years
+    'herd size not stated', 'herd production not stated', 'years of production not stated',
     'the dates and timePeriodComment disagree',
     'stated allocation factor differs from the computed one',
     'allocation sources not named',     # the answer is the comment, with this dataset's factors
@@ -151,9 +156,10 @@ def finding_rows(finding) -> list:
     field = FIELD_ROWS.get(str(finding.column))
     if not field and str(finding.column).startswith('dataGeneratorAndPublication_'):
         field = '61-68 (Checks)'
-    agri = [r for r in tagged if r[0] == 'agri']
-    if 'yield' in str(finding.kind).lower() and agri:
-        return agri                 # the yield is agri 3, none of the comment's own questions
+    agri = [r for r in tagged if r[0] in ('agri', 'livestock')]
+    if ('yield' in str(finding.kind).lower() or str(finding.kind).startswith(('herd ', 'years of'))) \
+            and agri:
+        return agri                 # the yield is agri 3, the herd livestock 3-5: not the comment's
     if not field:
         return tagged
     # The field's first row asks whether the field is right at all; the rows
@@ -221,14 +227,17 @@ def severity_of(finding) -> str | None:
 
 
 def parse_checklist_rows(text) -> list:
-    """'28-34 (Checks) / 3 (agri)' -> [('Checks', 28), ..., ('agri', 3)]."""
+    """'28-34 (Checks) / 3 (agri)' -> [('Checks', 28), ..., ('agri', 3)];
+    '3 (livestock)' -> [('livestock', 3)]."""
     rows = []
     for part in str(text or '').split('/'):
         match = re.match(r'\s*(\d+)(?:\s*-\s*(\d+))?\s*\((\w+)', part)
         if not match:
             continue
         first, last = int(match.group(1)), int(match.group(2) or match.group(1))
-        sheet = 'agri' if match.group(3).lower().startswith('agri') else 'Checks'
+        tag = match.group(3).lower()
+        sheet = 'agri' if tag.startswith('agri') else 'livestock' if tag.startswith('livestock') \
+            else 'Checks'
         rows.extend((sheet, n) for n in range(first, last + 1))
     return rows
 
@@ -355,7 +364,6 @@ def load_answers(project: str) -> dict:
     remembered, as the review window does, so it still holds after the row
     has left the sheet -- a --fresh pipeline run starts the datasets again
     from their input, and the question would otherwise come back."""
-    model = _model()
     frame = _input_rows(project)
     answers = {}
     for _, row in frame.iterrows():
@@ -752,6 +760,13 @@ def _input_rows(project: str) -> pd.DataFrame:
     if 'keys' not in frame.columns:
         frame = _read_sheet(project, SPECIFIC_SHEET)
     return frame if 'keys' in frame.columns else pd.DataFrame()
+
+
+def open_keys(project: str) -> set:
+    """The keys of the findings the review shows open: its Action_list rows."""
+    frame = _input_rows(project)
+    return {key for value in (frame['keys'] if 'keys' in frame.columns else ())
+            for key in _cell_keys(value)}
 
 
 def _sheet(wb, title, header, rows, widths, input_columns=(), freeze='A2'):
@@ -1193,7 +1208,8 @@ def write_review(project: str, findings: list, corrections: list = (),
     # The checks themselves, not row numbers: "Checks row 76" or
     # "76-78 (Checks) / 17 (agri)" means nothing without the checklist open.
     texts = skill.load_checklist_text(CHECKLIST_FILE)     # {(sheet, row): (area, check)}
-    sheet_of = {'Checks': 'Checks', 'agri': 'agri related checks'}
+    sheet_of = {'Checks': 'Checks', 'agri': 'agri related checks',
+                'livestock': 'livestock related checks'}
 
     def check_text(tag, number):
         area, check = texts.get((sheet_of[tag], number), ('', ''))

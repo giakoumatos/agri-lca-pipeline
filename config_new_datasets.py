@@ -91,18 +91,13 @@ META_APPLY_IN_PIPELINE = True
 # (no window), so the order of the two jobs does not matter.
 RUN_META_IN_PIPELINE = False
 
-# The review that opens when a run ends (or from the meta model): the HTML
+# The review that opens when a run ends (or from the meta model) is the HTML
 # review window (meta_model/review_app.py -- what needs you, the corrections,
-# every change marked word by word, and the review page with the checks), or,
-# with False, the Tkinter review window as before.  Choosing the datasets and
-# running stay in the chooser and the terminal either way.  The HTML window
-# falls back to the Tkinter one by itself when it cannot open; --tk on the
-# command line asks for the Tkinter one for that run.
-HTML_REVIEW = True
-
-# Where the HTML review shows itself: 'auto' (its own window when pywebview
-# is installed, else a Microsoft Edge app window, else the default browser),
-# 'webview', 'edge' or 'browser'.
+# every change marked word by word, and the review page with the checks).
+# Choosing the datasets and running stay in the chooser and the terminal.
+# Where it shows itself: 'auto' (its own window when pywebview is installed,
+# else a Microsoft Edge app window, else the default browser), 'webview',
+# 'edge' or 'browser'.
 REVIEW_WINDOW = 'auto'
 
 # ── Input datasets directory ──────────────────────────────────────────────────
@@ -125,16 +120,12 @@ PIPELINE_OUTPUT_FILE = os.path.join(OUTPUT_ROOT_DIR, _INPUT_STEM + '.xlsx')
 OLCAPEST_TOOL_FILE   = os.path.join(MODELS_DATA_DIR, 'OLCApest mapping tool_AG_updated.xlsx')
 OLCAPEST_INPUT_FILE  = os.path.join(INPUT_DATASETS_DIR, OLCAPEST_INPUT_FILENAME)
 OLCAPEST_INPUT_SHEET        = 'exchanges'
-OLCAPEST_INPUT_FILTER_GROUP = 'ToEnvironment'   # OLCApest redistributes existing elementary emissions
-OLCAPEST_OUTPUT_DIR  = OUTPUT_ROOT_DIR
 OLCAPEST_OUTPUT_FILE = PIPELINE_OUTPUT_FILE
 
 # ── Multinutrient file paths ──────────────────────────────────────────────────
-MULTINUTRIENT_OUTPUT_DIR  = OUTPUT_ROOT_DIR
 MULTINUTRIENT_OUTPUT_FILE = PIPELINE_OUTPUT_FILE
 
 # ── Agri Diesel file paths ────────────────────────────────────────────────────
-AGRI_DIESEL_OUTPUT_DIR  = OUTPUT_ROOT_DIR
 AGRI_DIESEL_OUTPUT_FILE = PIPELINE_OUTPUT_FILE
 AGRI_DIESEL_SPLIT_DIR   = os.path.join(OUTPUT_ROOT_DIR, 'crop_datasets_new')
 AGRI_DIESEL_CHUNK_SIZE  = 50

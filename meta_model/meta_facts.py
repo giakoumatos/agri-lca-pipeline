@@ -294,15 +294,3 @@ def cross_field_checks(row, exchanges, families=None) -> list:
                             f'Fine if it is a stated proxy or source, otherwise a copied text.',
                             ROW_GEO_TEXT))
     return out
-
-
-def facts_rows(labels: dict) -> list:
-    """The review's Facts sheet: [dataset, activity, fact, value, where], one
-    row per fact used, the provider's and the derived alike."""
-    rows = []
-    for (dataset, activity), facts in sorted(USED.items()):
-        for fact, (value, where) in sorted(facts.items()):
-            rows.append([labels.get(dataset, os.path.splitext(dataset)[0]), activity, fact,
-                         value, 'provider (facts sheet)' if where == PROVIDED
-                         else f'derived from {where}'])
-    return rows

@@ -64,6 +64,12 @@ DONE = (
     (('applied without its emission', "project's emission model"),
      'Missing nitrogen and phosphorus emissions were added, and those off the emission factors of '
      'the other datasets corrected, with the factors the other datasets of the project use.'),
+    (('enteric methane',),
+     'The missing methane from the animals\' digestion was added, calculated from their feed '
+     'intake as the WFLDB guidelines do.'),
+    (('livestock water',),
+     'The water the animals use now has its water output: 17 % of it released to surface water, '
+     'the WFLDB default where no data are given (the other 83 % is consumed).'),
     (('diesel follows',),
      'The diesel of field operations whose amounts changed was recalculated with them.'),
     (("crop's name replaced",),
@@ -303,6 +309,7 @@ _CARBON_PART_RE = re.compile(r'(?P<name>[^;:]+?) (?P<amount>[\d.eE+-]+) kg x (?P
                              r'\((?P<source>[^)]*)\) x 44/12 = (?P<co2>[\d.eE+-]+) kg')
 _KG_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*kg\b')
 _M2_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*m2\b')
+_M3_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*m3\b')
 _LAND_USE_RE = re.compile(r'occupies (?P<occupied>.+?) but transforms land to (?P<to>.+?):')
 
 
@@ -402,12 +409,13 @@ def _land(kind, f) -> str | None:
 
 def _water(kind, f) -> str | None:
     where = '{where}'
-    if kind == io_rules.KIND_WATER and 'cleaning share' in _clean(f.found):
-        return (f'Water balance ({where}): the water the dataset takes in ("{_flow(f.column)}") is '
-                f'drinking and cleaning water together. The animals consume the drinking water, but '
-                f'the cleaning water leaves the farm again -- it evaporates (to air) or drains away '
-                f'(to surface and ground water). How much of it is cleaning water, and where does '
-                f'it go?')
+    if kind == io_rules.KIND_LIVESTOCK_WATER:
+        return (f'Water balance ({where}): the dataset takes in water for the animals '
+                f'("{_flow(f.column)}") but reports none leaving the farm. Where no data are given, '
+                f'the WFLDB guidelines count 83 % of the water animals use as consumed and 17 % as '
+                f'released. We propose to add the released 17 %, '
+                f'{_fig(_figure_in(f.expected, _M3_RE))} m3, as water to surface water; please '
+                f'confirm, or give the water that leaves the farm if you know it.')
     if kind == io_rules.KIND_WATER and 'cleaning water' in _clean(f.found):
         return (f'Water balance ({where}): the dataset takes in cleaning water ("{_flow(f.column)}") '
                 f'but reports no water leaving the farm. Unlike the animals\' drinking water, it is '
@@ -578,13 +586,26 @@ def _request(action: dict) -> str | None:
         return (f'Yield ({where}): the yield is not stated. Please give it in kg per hectare: the '
                 f'land occupation and transformation and the field operations per kg are calculated '
                 f'from it.')
+    if kind == 'herd size not stated':
+        return (f'Herd size ({where}): the dataset does not say how many animals the herd has. '
+                f'Please give the number of animals, by category if the herd has them (breeding '
+                f'females, breeding males, young animals).')
+    if kind == 'herd production not stated':
+        produced = re.search(r'\]\s*(\S+) of (.+?) per year', expected)
+        what = f'{produced.group(1)} of {produced.group(2)}' if produced else 'its reference product'
+        return (f'Herd production ({where}): the dataset does not say how many {what} the herd '
+                f'produces a year. Please give it: every input and emission per '
+                f'{produced.group(1) if produced else "unit"} is the herd\'s yearly total divided by it.')
+    if kind == 'years of production not stated':
+        return (f'Years of production ({where}): the reference product is meat, but the dataset does '
+                f'not give its total years of production. Please give them.')
     if kind == io_rules.KIND_FOSSIL_CO2:
         return _fossil_co2(f)
     if kind in (io_rules.KIND_OCCUPATION, io_rules.KIND_LAND_BALANCE, io_rules.KIND_LAND_PAIR,
                 io_rules.KIND_LAND_TYPE):
         return _land(kind, f) or f'Land use ({where}): {_readable(note)}'
     if kind in (io_rules.KIND_WATER, io_rules.KIND_IRRIGATION, io_rules.KIND_IRRIGATION_BALANCE,
-                io_rules.KIND_IRRIGATION_TECHNIQUE):
+                io_rules.KIND_IRRIGATION_TECHNIQUE, io_rules.KIND_LIVESTOCK_WATER):
         return _water(kind, f)
     if kind in (io_rules.KIND_NITROGEN, io_rules.KIND_PHOSPHORUS):
         nutrient, symbol = (('nitrogen', 'N') if kind == io_rules.KIND_NITROGEN else ('phosphorus', 'P'))
@@ -621,9 +642,30 @@ def _request(action: dict) -> str | None:
                 f'the dry mass and carbon content of the product.')
     if kind == io_rules.KIND_LIVESTOCK:
         missing = found.replace('missing: ', '')
-        return (f'Livestock emissions ({where}): the emissions of the animals (methane from digestion '
-                f'and manure, ammonia and nitrous oxide from manure) are missing: {missing}. Please '
-                f'add them.')
+        return (f'Livestock emissions ({where}): the dataset has no {missing}. Animals emit methane '
+                f'(from digestion and manure) and their manure emits ammonia, nitrous oxide, '
+                f'nitrogen oxides and nitrate, whether it is stored or left on the pasture. Please '
+                f'add them, calculated as the WFLDB guidelines do (we give each formula in the '
+                f'review) or with your own method, and name the method in each comment. We need '
+                f'the herd\'s feed intake, the nitrogen it excretes, how the manure is managed and '
+                f'the climate.')
+    if kind == io_rules.KIND_ENTERIC:
+        return (f'Enteric methane ({where}): the dataset has no methane. Calculated from the '
+                f'animals\' feed intake as the WFLDB guidelines do, the methane from digestion is '
+                f'{_fig(_figure_in(expected))} kg. We propose to add it; please confirm, or give '
+                f'your own figure.')
+    if kind == io_rules.KIND_LIVESTOCK_CALC and 'Methane' in _flow(f.column):
+        return (f'Enteric methane ({where}): the dataset gives {_fig(_figure_in(found))} kg. '
+                f'Calculated from the animals\' feed intake as the WFLDB guidelines do, the '
+                f'methane from digestion is {_fig(_figure_in(expected))} kg. Please check your '
+                f'figure, or tell us the method it was calculated with.')
+    if kind == io_rules.KIND_LIVESTOCK_CALC:
+        return (f'Nitrogen oxides ({where}): the dataset gives {_fig(_figure_in(found))} kg. The '
+                f'WFLDB guidelines take 40 % of the nitrogen lost from manure as gas to be nitrogen '
+                f'oxides and 60 % ammonia; with the dataset\'s ammonia this gives '
+                f'{_fig(_figure_in(expected))} kg. Does your ammonia figure stand for the ammonia '
+                f'alone, or for all the nitrogen lost as gas (then we split it 60 % ammonia, 40 % '
+                f'nitrogen oxides)? Please also tell us how the nitrogen oxides were calculated.')
     if kind == 'organic production with synthetic nitrogen fertiliser':
         used = re.search(r'the inventory has:\s*(.+?)\.?$', note)
         return (f'Organic production ({where}): the dataset is organic, but its inventory includes '

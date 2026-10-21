@@ -456,17 +456,6 @@ INCLUDED_START_PREFIX = 'This activity starts '
 _INCLUDED_START_OK     = re.compile(r'^\s*This activity starts (?:with|after|at)\b', re.IGNORECASE)
 _INCLUDED_START_LEGACY = re.compile(r'^\s*This activity begins (with|after|at)\b', re.IGNORECASE)
 
-# A worked example of the full standard, for the fix sheet and for anyone
-# writing one from scratch: opening, then inputs, then the activities covered.
-INCLUDED_START_EXAMPLE = (
-    'This activity starts after the harvest of the previous crop. A non-hibernating '
-    'green manure crop is modelled between harvest of the previous crop and soil '
-    'cultivation of the current crop. Included inputs are seeds (crop and green '
-    'manure), mineral fertilizer and plant protection products. Activities of soil '
-    'cultivation, sowing, fertilizer application, farm manure spreading, pest and '
-    'pathogen control, weed control and harvest are included.'
-)
-
 
 def included_start_status(text) -> tuple:
     """
@@ -554,6 +543,94 @@ def set_yield_line(text, value) -> str:
                 + body[placeholder.end():]).strip()
 
     return (body.rstrip() + (' ' if body.strip() else '') + canonical + '.').strip()
+
+
+# ── The herd: what a livestock dataset states instead of a yield ────────────
+# A herd has no yield per hectare (the review checklist's livestock related
+# checks, row 2).  Its amounts per kg are the herd's yearly totals divided by
+# what it produces, so the general comment states the herd: how many animals
+# it has (row 3) and how much of the reference product it produces a year
+# (row 4) -- and, where meat is the reference product, its total years of
+# production (row 5).  Read however a provider words it; added in the locked
+# form below, which downstream code reads back.
+
+HERD_FACTS = ('size', 'production', 'years')
+HERD_TEMPLATES = {'size': 'Herd size: [{value}] animals',
+                  'production': 'Herd production: [{value}] {unit} of {product} per year',
+                  'years': 'Years of production: [{value}] years'}
+_HERD_VALUE = r'(?P<value>\d[\d.,]*(?:[eE][+-]?\d+)?)'
+_HERD_GAP = r'[^.\d]{0,40}?\[?\s*'
+_ANIMALS = (r'(?:animals|head|heads|cows|ewes|does|goats|sheep|sows|pigs|hens|birds|'
+            r'bulls|heifers|calves|buffaloes)')
+HERD_FACT_RES = {
+    'size': (re.compile(r'\bherd size\b' + _HERD_GAP + _HERD_VALUE, re.IGNORECASE),
+             re.compile(r'\bnumber of animals\b' + _HERD_GAP + _HERD_VALUE, re.IGNORECASE),
+             re.compile(r'\bherds? of\s+(?:about\s+|around\s+|some\s+)?' + _HERD_VALUE
+                        + r'\s*' + _ANIMALS + r'?\b', re.IGNORECASE),
+             re.compile(_HERD_VALUE + r'\s*' + _ANIMALS + r'\s+(?:per|in (?:the|a|each))\s+herd\b',
+                        re.IGNORECASE)),
+    'production': (re.compile(r'\bherd production\b' + _HERD_GAP + _HERD_VALUE, re.IGNORECASE),
+                   re.compile(_HERD_VALUE + r'\s*\]?\s*(?:kg|t|tonnes?|l|litres?|liters?)\b[^.]{0,80}?'
+                              r'\bper herd\b', re.IGNORECASE)),
+    'years': (re.compile(r'\byears of production\b' + _HERD_GAP + _HERD_VALUE, re.IGNORECASE),
+              re.compile(_HERD_VALUE + r'\s*\]?\s*years? of (?:production|productive life)\b',
+                         re.IGNORECASE)),
+}
+_HERD_LOCKED_RES = {fact: re.compile(re.escape(template.split('[')[0]) + r'\s*\[[^\]]*\][^.]*',
+                                     re.IGNORECASE)
+                    for fact, template in HERD_TEMPLATES.items()}
+# Meat as the reference product: an animal sold by its live weight, or meat.
+MEAT_PRODUCT_RE = re.compile(r'\blive ?weight\b|\bfor slaughtering\b|\bmeat\b|\bcarcass\b|\bbeef\b'
+                             r'|\bpork\b|\bmutton\b|\bveal\b', re.IGNORECASE)
+
+
+def is_meat_product(name) -> bool:
+    """Whether a reference product is meat (live weight sold, or meat)."""
+    return bool(MEAT_PRODUCT_RE.search(str(name or '')))
+
+
+def herd_fact(text, fact: str):
+    """The figure a general comment states for a herd fact ('size',
+    'production', 'years'), however worded, or None."""
+    body = str(text or '')
+    for pattern in HERD_FACT_RES[fact]:
+        match = pattern.search(body)
+        if match:
+            value = parse_number_loose(match.group('value'))
+            if value is not None:
+                return value
+    return None
+
+
+def _plain_figure(value) -> str:
+    """A figure as the locked lines write it: no exponent, no thousands separator."""
+    number = float(value)
+    if number == int(number):
+        return str(int(number))
+    return f'{float(f"{number:.6g}"):f}'.rstrip('0').rstrip('.')
+
+
+def herd_line(fact: str, value, unit: str = '', product: str = '') -> str:
+    """The locked line of a herd fact."""
+    return HERD_TEMPLATES[fact].format(value=_plain_figure(value), unit=unit or 'kg',
+                                       product=product or 'the reference product')
+
+
+def set_herd_line(text, fact: str, value, unit: str = '', product: str = '') -> str:
+    """Put a herd fact into a comment in the locked form: its locked line
+    replaced, or added as a sentence of its own -- before the locked line of
+    a fact that comes after it (size, production, years), else at the end."""
+    line = herd_line(fact, value, unit, product)
+    body = str(text or '')
+    locked = _HERD_LOCKED_RES[fact].search(body)
+    if locked:
+        return body[:locked.start()] + line + body[locked.end():]
+    later = [m for f in HERD_FACTS[HERD_FACTS.index(fact) + 1:]
+             for m in [_HERD_LOCKED_RES[f].search(body)] if m]
+    if later:
+        at = min(m.start() for m in later)
+        return body[:at] + line + '. ' + body[at:]
+    return (body.rstrip() + (' ' if body.strip() else '') + line + '.').strip()
 
 
 def replace_crop_word(text, wrong_crop: str, own_crop: str) -> str:

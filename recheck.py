@@ -10,8 +10,8 @@ Runs, on the workbooks in output/<project>/ as you left them:
     Write .spold files                each .spold from the corrected workbook
     Verify output                     complete and current
 
-then opens the review on the re-checked datasets -- the HTML review window
-(HTML_REVIEW in the config; --tk for the Tkinter one), as run_pipeline.py does.
+then opens the review window on the re-checked datasets, as run_pipeline.py
+does.
 
 Your edits win: what you changed in a workbook since the pipeline last wrote
 it -- a value, a name, a comment, a row deleted or added -- is kept, an answer
@@ -65,16 +65,15 @@ def main() -> int:
               "takes a few minutes.")
     sys.stdout.flush()
     code = run(project, files)
-    # The review of what was just re-checked, as run_pipeline.py opens it:
-    # the HTML review window (or the Tkinter one -- meta_model_ui.show_ui).
+    # The review of what was just re-checked, as run_pipeline.py opens it.
     if review and code != STOPPED_UNSAVED:
         print()
         print("  Opening the review window...")
         sys.stdout.flush()
         from config_new_datasets import META_MODEL_DIR
         sys.path.insert(0, META_MODEL_DIR)
-        from meta_model_ui import show_ui
-        show_ui(project=project, filenames=files)
+        from review_app import show_review
+        show_review(project=project, filenames=files)
     return code
 
 
