@@ -260,7 +260,7 @@ _NUMBER_VALUES = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6
                   'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10}
 _AVERAGE_RE = re.compile(
     r'\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)[- ]years?[- ]'
-    r'(?:average|mean|production period|period|cycle)\b'
+    r'(?:average|mean|production period|production cycle|period|cycle)\b'
     r'|\baverage (?:of|over) (?:the )?(?:past |last )?(\d{1,2}|one|two|three|four|five|six|'
     r'seven|eight|nine|ten) years\b', re.I)
 

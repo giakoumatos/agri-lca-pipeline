@@ -463,29 +463,49 @@ PROFILES = {
         },
     },
     'cashmere': {
-        'datasets': 1,
+        'datasets': 2,
         'constants': {
             'technologyLevel': 'Current',
         },
         'always_empty': (
             'synonyms',
+            'tags',
+            'dataEntryBy_personName',
+            'dataGeneratorAndPublication_dataPublishedIn',
+            'dataGeneratorAndPublication_pageNumbers',
+            'dataGeneratorAndPublication_personName',
+            'dataGeneratorAndPublication_publishedSourceId',
+            'modellingAndValidation_percent',
+            'fileAttributes_majorRelease',
+            'fileAttributes_minorRelease',
+            'fileAttributes_majorRevision',
+            'fileAttributes_minorRevision',
         ),
         'regions': (),
         'families': {
             'cashmere goat production': {
-                'datasets': 1,
-                'isic': None,
+                'datasets': 2,
+                'isic': '0144:Raising of sheep and goats',
                 'fixed_segments': 1,
                 'optional_last': False,
                 'segment_counts': [1],
-                'open_axes': [False],
+                'open_axes': [True],
                 'axis_labels': [None],
                 'optional_label': None,
                 'optional_vocabulary': [],
                 'vocabulary': [
-                    ['farmed'],
+                    ['farmed', 'nomadic'],
                 ],
                 'templates': {
+                    'allocationComment': [
+                        'For the allocation of raw cashmere, a factor of {1} is used (while for goat for slaughtering, live weight the factor is {2} and for {3} milk the factor is {4} derived from an economic-physical allocation. Raw cashmere and goat for slaughtering, live weight, and {5} milk yields are reported by the data provider. The average price of raw cashmere {6} €/t) and goat for slaughtering, live weight {7} €/t), and {8} milk {9} €/t) over the reference period (2022-2023) is reported by the data provider.',
+                    ],
+                    'includedActivitiesEnd': [
+                        'This activity ends with the delivery of the cashmere goat products at the farm gate. The emissions of the animals are included: methane from enteric fermentation, and the emissions from dung and urine deposited on {1} The system boundary is at the primary production {2} gate. The products of cashmere goat husbandry are raw cashmere fibre, live weight for meat, and milk; the products are allocated economically, by their prices (the source study allocates by protein content, with economic allocation as a sensitivity case; Longworth et al. 2026). All further processes after the primary production gate, including transport to processing facilities, scouring, dehairing, textile manufacturing, retail, use and end-of-life, are excluded.',
+                    ],
+                    'modellingAndValidation_extrapolations': [
+                        'The emissions due to pesticides use are calculated according to the OLCA-Pest model (Nemecek et al. 2022).',
+                    ],
                 },
             },
         },

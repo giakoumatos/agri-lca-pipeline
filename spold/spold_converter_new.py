@@ -1227,10 +1227,10 @@ def main(_input_path=None, _output_dir=None, _stem=None):
     # dataset that now has fewer of them -- leaves the old file behind, and
     # nothing distinguishes it from a current one when the folder is handed
     # over.  Only files this dataset wrote are touched: its own stem, and the
-    # per-activity files that start with it.
-    _written_before = sorted(
-        [f for f in Path(_output_dir).glob(_stem + '.spold')]
-        + [f for f in Path(_output_dir).glob(_stem + '_*.spold')])
+    # per-activity files that start with it -- not a regional dataset's file,
+    # whose name starts with a national dataset's stem.
+    _written_before = [Path(p) for p in
+                       spold_template.files_of_workbook(_output_dir, _stem)]
     for _old in _written_before:
         try:
             _old.unlink()
@@ -1260,6 +1260,10 @@ def main(_input_path=None, _output_dir=None, _stem=None):
 
         if len(activities) == 1:
             fname = _stem + '.spold'
+            renamed = spold_template.renamed_by_hand(
+                _output_dir, act_meta.get('activityName'), act_meta.get('geography'))
+            if renamed:
+                fname = os.path.basename(renamed)
         else:
             geo   = _safe(act_meta.get('geography'), str(idx))
             fname = f"{_stem}_{act_name}_{geo}.spold".replace('/', '_')

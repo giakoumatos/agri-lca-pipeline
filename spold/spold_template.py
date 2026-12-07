@@ -126,6 +126,70 @@ def find_template(output_dir: str, activity_id) -> tuple | None:
     return cached[1].get(activity_id)
 
 
+# ── A spold renamed by hand ──────────────────────────────────────────────────
+def renamed_by_hand(output_dir: str, activity_name, geography) -> str | None:
+    """
+    The path of this dataset's .spold under a name given by hand, or None.
+
+    A dataset's .spold is named after its workbook.  A .spold in spold_output
+    that no workbook of the project is named after, and that holds the same
+    activity in the same geography, is that file renamed -- "..., 2021 -
+    2025.spold" for a period corrected by hand -- and is written again under
+    that name, rather than doubled by a second file under the workbook's.
+    """
+    project_dir = os.path.dirname(os.path.abspath(output_dir))
+    stems = [os.path.splitext(n)[0] for n in os.listdir(project_dir)
+             if n.lower().endswith('.xlsx') and not n.startswith('~$')]
+    want = (_norm(activity_name), _norm(geography))
+    found = []
+    for path in sorted(glob.glob(os.path.join(output_dir, '*.spold'))):
+        name = os.path.basename(path)
+        if any(name == s + '.spold' or name.startswith(s + '_') for s in stems):
+            continue
+        try:
+            root = etree.parse(path).getroot()
+        except (OSError, etree.XMLSyntaxError):
+            continue
+        ds = _kid(root, 'activityDataset')
+        description = _kid(ds, 'activityDescription') if ds is not None else None
+        if description is not None and _activity_identity(description)[:2] == want:
+            found.append(path)
+    return found[0] if len(found) == 1 else None
+
+
+# ── The .spold files of one workbook ─────────────────────────────────────────
+def files_of_workbook(output_dir: str, stem: str) -> list:
+    """
+    The .spold files in output_dir written from the workbook named `stem`:
+    `<stem>.spold`, or `<stem>_<activity>_<geography>.spold` for each activity
+    of a workbook that holds several.
+
+    The name's start alone does not tell: a national dataset's name begins its
+    regions' names (`orange_production__integrated__irrigated__fresh_grade` and
+    `..._fresh_grade__centre`), so `<stem>_*` also matches every regional
+    workbook's file -- and clearing the national dataset's old files deleted
+    the regions' .spold.  A file that is, or starts with, the name of a longer
+    workbook of the project belongs to that workbook.
+    """
+    project_dir = os.path.dirname(os.path.abspath(output_dir))
+    try:
+        names = os.listdir(project_dir)
+    except OSError:
+        names = []
+    longer = [os.path.splitext(n)[0] for n in names
+              if n.lower().endswith('.xlsx') and not n.startswith('~$')
+              and os.path.splitext(n)[0].startswith(stem + '_')]
+    folder, own_name = glob.escape(output_dir), glob.escape(stem)
+    own = []
+    for path in sorted(glob.glob(os.path.join(folder, own_name + '.spold'))
+                       + glob.glob(os.path.join(folder, own_name + '_*.spold'))):
+        name = os.path.basename(path)
+        if any(name == s + '.spold' or name.startswith(s + '_') for s in longer):
+            continue
+        own.append(path)
+    return own
+
+
 # ── Comparing ────────────────────────────────────────────────────────────────
 def _norm(text) -> str:
     return re.sub(r'\s+', ' ', text or '').strip()

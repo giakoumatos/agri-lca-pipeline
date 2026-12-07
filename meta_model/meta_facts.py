@@ -222,9 +222,10 @@ def cross_field_checks(row, exchanges, families=None) -> list:
     named_facts = model.name_facts(row, families)
 
     # The water regime the name states, against the irrigation input and the
-    # land-use flows (whose names carry irrigated / non-irrigated too).
+    # land-use flows (whose names carry irrigated / non-irrigated too) -- a
+    # crop's: a livestock name has none (the name builder takes it out).
     regime = str(named_facts.get('water_regime') or '').lower()
-    if regime:
+    if regime and not model.is_livestock_row(row):
         named = 'irrigated' if regime == 'irrigated' else 'non-irrigated'
         irrigated = model.has_irrigation_exchange(row, exchanges)
         if named == 'irrigated' and not irrigated:

@@ -63,9 +63,18 @@ from config_new_datasets import CHECKLIST_FILE           # config/review/
 CHECKLIST_SHEETS = (('Checks', 'Checks'), ('agri related checks', 'agri'),
                     ('livestock related checks', 'livestock'))
 
-ACTION_SHEET = 'Action_list'
+ACTION_SHEET = 'feedback'
+# The sheet's name before the reviewer's layout of 2026-10-23, read back.
+OLD_ACTION_SHEET = 'Action_list'
 CORRECTIONS_SHEET = 'Corrections'
 CHANGES_SHEET = 'Changes Applied'
+# Every change on its own (dataset, field, old, new, reason): hidden, the
+# record behind the corrections Changes Applied states in a few sentences.
+CHANGES_DETAIL = '_changes'
+# The Action_list's columns a reader sees, the answer columns among them
+# under their readers' names (read back under the pipeline's).
+READER_NAMES = {'response_data_provider': 'your_fix', 'Answer': 'your_fix',
+                'Proposed answer': 'proposed_fix'}
 # Hidden: answers given per dataset (finding key -> answer).  The Action_list
 # holds one answer per row, these one per dataset, and they win where both
 # are given; answers that set a dataset's own values are kept here after they
@@ -367,6 +376,8 @@ def load_answers(project: str) -> dict:
     frame = _input_rows(project)
     answers = {}
     for _, row in frame.iterrows():
+        if _combined(row):
+            continue                    # each of its points needs its own value
         value = resolve_answer(row.get('your_fix'), row.get('choices'),
                                row.get('proposed_fix'))
         if value is None:
@@ -421,7 +432,7 @@ def _typed_before(project: str) -> tuple:
     if not os.path.isfile(review_path(project)):
         return typed, applies
     for _, row in _input_rows(project).iterrows():
-        if not _model()._blank(row.get('your_fix')):
+        if not _model()._blank(row.get('your_fix')) and not _combined(row):
             for key in _cell_keys(row.get('keys')):
                 typed[key] = row.get('your_fix')
     for _, row in _read_sheet(project, CORRECTIONS_SHEET).iterrows():
@@ -709,6 +720,87 @@ def _write_decisions_sheet(wb, rows: list) -> None:
     ws.sheet_state = 'hidden'
 
 
+# Where a dataset's workbook name is kept in the review: (sheet, column, whole
+# cell or within a key).  A key reads "project||dataset[ @@ activity]|...".
+_DATASET_CELLS = (('_answers', 'key', 'key'), (REGISTER_SHEET, 'key', 'key'),
+                  (REGISTER_SHEET, 'dataset', 'cell'), (DECISIONS_SHEET, 'dataset', 'cell'),
+                  ('_log', 'dataset', 'cell'), ('_written', 'dataset', 'cell'),
+                  ('_your_edits', 'dataset', 'cell'), (ACTION_SHEET, 'keys', 'key'),
+                  ('Activities overview', 'Source file', 'cell'))
+
+
+def rename_dataset(project: str, old: str, new: str) -> int:
+    """The review's answers, decisions, log and edits of the workbook `old`
+    moved to `new` -- the same dataset, found in output/ under another name
+    (recheck.output_workbooks).  Where both names hold an entry with the same
+    key, the one applied last is kept.  Returns the cells changed."""
+    path = review_path(project)
+    if old == new or not os.path.isfile(path):
+        return 0
+    wb = load_workbook(path)
+    changed = 0
+    for sheet, column, how in _DATASET_CELLS:
+        if sheet not in wb.sheetnames:
+            continue
+        ws = wb[sheet]
+        header = [c.value for c in ws[1]]
+        if column not in header:
+            continue
+        col = header.index(column) + 1
+        for r in range(2, ws.max_row + 1):
+            cell = ws.cell(r, col)
+            value = cell.value
+            if not isinstance(value, str):
+                continue
+            after = (value.replace(f'||{old}', f'||{new}') if how == 'key'
+                     else new if value == old else value)
+            if after != value:
+                cell.value = after
+                changed += 1
+    # One entry per key: the register's latest, the answers' last.
+    for sheet, order in ((REGISTER_SHEET, 'last_applied'), (ANSWERS_DATA, None)):
+        if sheet not in wb.sheetnames:
+            continue
+        ws = wb[sheet]
+        header = [c.value for c in ws[1]]
+        rows = [[c.value for c in row] for row in ws.iter_rows(min_row=2)]
+        if order in header:
+            rows.sort(key=lambda r: str(r[header.index(order)] or ''))
+        kept = {}
+        for row in rows:
+            kept[row[0]] = row
+        if len(kept) < len(rows):
+            ws.delete_rows(2, ws.max_row)
+            for row in kept.values():
+                ws.append(row)
+    _save_atomically(wb, path)
+    _READ_CACHE.clear()
+    return changed + _rename_deletions(project, old, new)
+
+
+def _rename_deletions(project: str, old: str, new: str) -> int:
+    """The deletion log's entries of `old` filed under `new` (rename_dataset)."""
+    import json
+    from config_new_datasets import deletions_path
+    path = deletions_path(_model().meta_output_dir(project, create=False))
+    try:
+        with open(path, encoding='utf-8') as fh:
+            log = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    moved = {}
+    for key, entry in log.items():
+        if entry.get('dataset') == old:
+            entry = dict(entry, dataset=new)
+            key = new + key[len(old):] if key.startswith(old) else key
+        moved.setdefault(key, entry)
+    changed = sum(1 for e in log.values() if e.get('dataset') == old)
+    if changed:
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(moved, fh, indent=1, ensure_ascii=False)
+    return changed
+
+
 def add_decisions(project: str, rows: list) -> int:
     """
     Add decisions to the project's review (the Action_list shows them from the
@@ -756,10 +848,17 @@ INPUT_COLUMNS = ('proposed_fix', 'choices', 'your_fix', 'how_to_fix', 'current_v
 def _input_rows(project: str) -> pd.DataFrame:
     """The rows that carry answers: the Action_list, or -- a workbook written
     before the livestock layout -- Specific items."""
-    frame = _read_sheet(project, ACTION_SHEET)
+    frame = _read_sheet(project, ACTION_SHEET).rename(columns=READER_NAMES)
+    if 'keys' not in frame.columns:
+        frame = _read_sheet(project, OLD_ACTION_SHEET).rename(columns=READER_NAMES)
     if 'keys' not in frame.columns:
         frame = _read_sheet(project, SPECIFIC_SHEET)
     return frame if 'keys' in frame.columns else pd.DataFrame()
+
+
+def _combined(row) -> bool:
+    """A feedback row asking once for several points (COMBINED_HOW)."""
+    return str(row.get('combined') or '').strip().lower() == 'yes'
 
 
 def open_keys(project: str) -> set:
@@ -905,7 +1004,7 @@ def _skill_change(row, labels) -> list:
     by = _changed_by(text(row.get('by')), issue)
     return [labels.get(text(row.get('dataset')), text(row.get('dataset'))),
             text(row.get('field')), text(row.get('before')) or '(empty / not present)',
-            text(row.get('after')), '',
+            text(row.get('after')),
             f'{issue} -- {by}' if by else issue]
 
 
@@ -933,7 +1032,8 @@ def append_changes(project: str, committed: list = (), applied: dict | None = No
         for row in rows:
             wb[LOG_SHEET].append(['' if row.get(c) is None else str(row.get(c))
                                   for c in LOG_COLUMNS])
-    if CHANGES_SHEET in wb.sheetnames:
+    detail = CHANGES_DETAIL if CHANGES_DETAIL in wb.sheetnames else CHANGES_SHEET
+    if detail in wb.sheetnames:
         labels = {}
         if 'Activities overview' in wb.sheetnames:
             for label, _name, source, *_ in wb['Activities overview'].iter_rows(
@@ -941,7 +1041,7 @@ def append_changes(project: str, committed: list = (), applied: dict | None = No
                 if source:
                     labels[str(source)] = str(label)
         for row in filter(None, map(reported_change, rows)):
-            wb[CHANGES_SHEET].append(_skill_change(row, labels))
+            wb[detail].append(_skill_change(row, labels))
         _write_register_sheet(wb, register)
         if CORRECTIONS_SHEET in wb.sheetnames:
             _write_corrections_sheet(wb, register, labels)
@@ -982,11 +1082,13 @@ OLD_SHEETS = ('Specific items', 'Flow issues')        # merged into the Action_l
 # Properties_check, Facts, the checklist sheets, All findings) repeats the
 # datasets or the Action_list and is not written.  Corrections is gone with
 # it: a correction is refused in the review window, and the register keeps it.
-SHEET_ORDER = ('Verdict', ACTION_SHEET, CHANGES_SHEET)
+SHEET_ORDER = (ACTION_SHEET, CHANGES_SHEET)
 # Kept but hidden: the bookkeeping the pipeline reads back.  The overview
-# gives each dataset's name in the review (append_changes).
-HIDDEN_SHEETS = ('Activities overview', DECISIONS_SHEET, ANSWERS_DATA, LOG_SHEET, REGISTER_SHEET,
-                 '_written', '_your_edits')      # your_edits.WRITTEN_SHEET, YOURS_SHEET
+# gives each dataset's name in the review (append_changes); the Verdict holds
+# the message to the data provider (provider_message.py), unhidden to copy it.
+HIDDEN_SHEETS = ('Verdict', 'Activities overview', DECISIONS_SHEET, ANSWERS_DATA, LOG_SHEET,
+                 REGISTER_SHEET, CHANGES_DETAIL,
+                 '_written', '_your_edits')  # your_edits.WRITTEN_SHEET, YOURS_SHEET
 HEADER_FONT = Font(bold=True, color='FFFFFF')
 HEADER_FILL = '305496'
 
@@ -1043,6 +1145,490 @@ def _read_dataset(project: str, dataset: str) -> dict:
     return {} if sheets is None else {name: frame.copy() for name, frame in sheets.items()}
 
 
+# ── Changes Applied, grouped ────────────────────────────────────────────────
+# One line per kind of correction, in plain personless words, the changes
+# themselves folded under it (Excel's outline, +).  A change goes to the first
+# group whose pattern its reason matches; one corrected in the workbook by
+# hand, to the group its field and flow say.  Rebuilt from the rows on every
+# write, so it holds for the rows a run or the review window appends.
+_GROUP_MARK = '▸ '
+CHANGE_GROUPS = (
+    ('deleted', 'Rows removed (template examples, zero amounts, rows replaced by others), each '
+                'with its content.'),
+    ('perkg', 'Herd totals converted to amounts per kg of the reference product: each input and '
+              'emission for the herd\'s year divided by the herd\'s yearly production.'),
+    ('herd', 'Herd size and yearly production stated in the general comment.'),
+    ('merged', 'Flows entered more than once in the same place added up into one row, each part '
+               'listed in its comment.'),
+    ('props', 'Properties of products and inputs completed from Master Data and the ecoinvent '
+              'defaults, or corrected.'),
+    ('texts', 'Exchange comments and metadata texts completed or corrected from the source '
+              'study, with their references.'),
+    ('names', 'Flow names, groups, compartments, units and geography aligned with ecoinvent '
+              'Master Data.'),
+    ('emissions', 'Emissions calculated or corrected with the methods named in their comments '
+                  '(nitrogen, phosphorus, pesticides, CO2).'),
+    ('water', 'Water inputs split by source and water released added.'),
+    ('land', 'Land occupation and transformation calculated.'),
+    ('amounts', 'Inputs, prices and production volumes corrected (fertiliser nutrients, units, '
+                'prices in EUR2005, volumes).'),
+    ('packaging', 'Packaging of fertilisers and pesticides added.'),
+    ('quality', 'Uncertainty and pedigree completed (ecoinvent data quality guideline, Table 10.3).'),
+    ('meta', 'Metadata completed in the template format (ISIC class, technology level, dates); '
+             'template instructions removed.'),
+    ('other', 'Other corrections.'),
+)
+_GROUP_TEXT = dict(CHANGE_GROUPS)
+# By the recorded reason, first match wins.
+_BY_REASON = (
+    ('herd', r'herd (?:size|production) not stated'),
+    ('perkg', r'per kg of|whole herd'),
+    ('merged', r'more than once|merged flow'),
+    ('quality', r'uncertainty|pedigree'),
+    ('texts', r'comment|allocation sources|garbled|full stop|text repeated|period of the data|'
+              r'included-?activities|house wording|sentence|opening'),
+    ('props', r'propert|ecoinvent defaults'),
+    ('packaging', r'packaging'),
+    ('water', r'water'),
+    ('land', r'land |occupation|transformation|cropland'),
+    ('amounts', r'litre|price|EUR2005|production volume|NPK|multinutrient fertiliser'),
+    ('emissions', r'Multinutrient|OLCA|emission|nitrate|nitrous|carbon of urea|pesticide|'
+                  r'parasite|herbicide|manure'),
+    ('names', r'name|SimaPro|misspelled|geography|compartment|renamed'),
+    ('meta', r'template|normalisation|^missing|unexpected value|meta columns|value filled|'
+             r'reference amount'),
+)
+_EMISSION_FLOW_RE = re.compile(r'Methane|Dinitrogen|Ammonia|Nitrogen oxides|Carbon dioxide|'
+                               r'Phosphate|Phosphorus|Nitrate|Abamectin|Avermectin|Atrazine', re.I)
+_META_TEXTS = ('generalComment', 'geographyComment', 'includedActivitiesStart',
+               'includedActivitiesEnd', 'modellingAndValidation_extrapolations',
+               'modellingAndValidation_samplingProcedure', 'allocationComment',
+               'technologyComment', 'timePeriodComment')
+# Who did a change is not the review's to say.
+_PERSON_RE = re.compile(r'\s*--\s*(?:your answer|your edit|hand edit)\s*$', re.I)
+_PERSON_WORDS = (('kept answer retired: your edit wins',
+                  'an earlier answer replaced by the correction in the workbook'),
+                 ('your edit in the workbook', 'corrected in the workbook'),
+                 ('as the product you renamed', 'with the renamed product'))
+
+
+def _personless(text: str) -> str:
+    text = _PERSON_RE.sub('', str(text or ''))
+    for old, new in _PERSON_WORDS:
+        text = text.replace(old, new)
+    return text
+
+
+def change_group(field: str, new: str, reason: str) -> str:
+    """The group (CHANGE_GROUPS) of one Changes Applied row."""
+    field, new, reason = str(field or ''), str(new or ''), str(reason or '')
+    if '(deleted)' in field or new.strip() == '(deleted)' or re.search(r' row .* deleted$', field):
+        flow = re.search(r'"([^":#]+)', field)
+        if not flow or not re.search(r'water|avermectin', flow.group(1), re.I):
+            return 'deleted'
+    if 'your edit' not in reason:
+        for group, pattern in _BY_REASON:
+            if re.search(pattern, reason, re.I):
+                return group
+    # Corrected in the workbook: by the field and the flow.
+    flow = (re.search(r'"([^":#]+)', field) or re.search(r'^\w+:\s*([^:]+)', field))
+    flow = flow.group(1).strip() if flow else ''
+    column = field.rsplit(':', 1)[-1].strip()
+    if field.startswith('properties'):
+        return 'props'
+    if field.startswith('meta'):
+        return 'texts' if column in _META_TEXTS else 'meta'
+    if re.search(r'reliability|completeness|Correlation|uncertainty|variance', column):
+        return 'quality'
+    if re.search(r'^Water', flow):
+        return 'water'
+    if re.search(r'Occupation|Transformation', flow):
+        return 'land'
+    if 'packaging' in flow:
+        return 'packaging'
+    if column == 'comment':
+        return 'texts'
+    if column in ('name', 'subcompartment', 'compartment', 'unitName', 'geography'):
+        return 'names'
+    if _EMISSION_FLOW_RE.search(flow):
+        return 'emissions'
+    if column.startswith('PV_') or column in ('mathematicalRelation', 'variableName')             or re.search(r'fertiliser|amount', field):
+        return 'amounts'
+    return 'other'
+
+
+def _item_and_part(field: str) -> tuple:
+    """(the flow or field changed, what of it) from a Field / Exchange cell:
+    'exchanges: Methane #1: amount' -> ('Methane', 'amount')."""
+    field = str(field or '')
+    added = re.search(r'^(\w+) row "([^":#]+?)\s*(?:::[^"]*)?(?:#\d+)?"\s+(added|deleted)', field)
+    if added:
+        return added.group(2).strip(), f'{added.group(1)} rows {added.group(3)}'
+    dotted = re.match(r'^(\w+)\.(\w+)\s*::\s*(.+?)(?:\s*\(.*\))?$', field)
+    if dotted:
+        return dotted.group(3).strip(), dotted.group(2)
+    colon = re.match(r'^(\w+):\s*(.+?)(?:\s*#\d+)?(?::\s*(\w+))?$', field)
+    if colon:
+        return colon.group(2).strip(), colon.group(3) or colon.group(1)
+    meta = re.match(r'^(?:meta\.)?(\w+)$', field)
+    return (field, 'metadata') if meta else (field, '')
+
+
+# Lines of old and new values a grouped row shows; the hidden log keeps all.
+_CHANGE_LINES = 60
+
+
+def _clip(text, limit: int = 160) -> str:
+    text = re.sub(r'\s+', ' ', '' if text is None else str(text)).strip()
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def group_changes(ws, start: int = 2) -> None:
+    """
+    Changes Applied grouped: one row per dataset, kind of correction and field
+    -- the amounts of 37 exchanges converted per kg are one row, its flows
+    listed with their old and new values -- in the order of CHANGE_GROUPS,
+    the reason its group's sentence.  Every row visible; the hidden log keeps
+    each change on its own.  `start`: the first row to group -- the rows
+    just appended (append_changes); those above are grouped already.
+    """
+    for merged in list(ws.merged_cells.ranges):
+        ws.unmerge_cells(str(merged))
+    for index in list(ws.row_dimensions):
+        ws.row_dimensions[index].hidden = False
+        ws.row_dimensions[index].outline_level = 0
+    drop_checklist_column(ws)
+    # Dataset, Field / Exchange, Old value, New value, Reason.
+    rows = [[c.value for c in row][:5] for row in ws.iter_rows(min_row=start)]
+    rows = [r + [None] * (5 - len(r)) for r in rows
+            if any(v not in (None, '') for v in r) and not str(r[0] or '').startswith(_GROUP_MARK)]
+    for r in rows:
+        r[3] = _personless(r[3]) if isinstance(r[3], str) else r[3]
+        r[4] = _personless(r[4])
+    # The same change logged by several runs: once.
+    rows = list({tuple('' if v is None else str(v) for v in r[:4]): r for r in rows}.values())
+    order = {g: i for i, (g, _) in enumerate(CHANGE_GROUPS)}
+    group_of_text = {text: g for g, text in CHANGE_GROUPS}
+    combined = collections.OrderedDict()
+    for r in rows:
+        # A row grouped before (its reason a group's sentence) stays as it is.
+        done = group_of_text.get(r[4])
+        group = done or change_group(r[1], r[3], r[4])
+        combined.setdefault((order[group], str(r[0] or ''), group, bool(done)), []).append(r)
+    if ws.max_row >= start:
+        ws.delete_rows(start, ws.max_row - start + 1)
+    for (_, dataset, group, done), members in sorted(combined.items(), key=lambda kv: kv[0][:2]):
+        sentence = _GROUP_TEXT[group]
+        if done:
+            for r in members:
+                ws.append(r)
+            continue
+        if len(members) == 1:
+            r = members[0]
+            ws.append([dataset, r[1], r[2], r[3], sentence])
+            continue
+        labelled = []
+        for r in members:
+            item, part = _item_and_part(r[1])
+            labelled.append((f'{item} ({part})' if part and part not in item else item, r))
+        items = list(dict.fromkeys(_item_and_part(r[1])[0] for r in members))
+        shown = labelled[:_CHANGE_LINES]
+        more = (f'\n… and {len(labelled) - _CHANGE_LINES} more' if len(labelled) > _CHANGE_LINES
+                else '')
+        ws.append([dataset,
+                   f'{len(members)} changes: ' + '; '.join(items),
+                   '\n'.join(f'{label}: {_clip(r[2], 100)}' for label, r in shown) + more,
+                   '\n'.join(f'{label}: {_clip(r[3], 100)}' for label, r in shown) + more,
+                   sentence])
+    # The skill's colours: the old value red, the new one green.
+    old_fill, new_fill = fill('FCE5CD'), fill('D9EAD3')
+    for row in ws.iter_rows(min_row=start):
+        for cell in row:
+            cell.alignment = WRAP
+        row[2].fill, row[3].fill = old_fill, new_fill
+    for letter, width in zip('ABCDE', (22, 30, 40, 40, 40)):
+        ws.column_dimensions[letter].width = width
+
+
+def drop_checklist_column(ws) -> None:
+    """Changes Applied without its Checklist row column (the reviewer's
+    layout): the skill writes it, the review does not show it."""
+    header = [c.value for c in ws[1]]
+    if 'Checklist row' in header:
+        ws.delete_cols(header.index('Checklist row') + 1)
+
+
+def corrections_done(ws) -> list:
+    """The corrections the email lists: the groups of Changes Applied, in its
+    words and order, each with its number of changes -- so the email says
+    nothing the workbook does not show."""
+    header = [c.value for c in ws[1]]
+    reason_at = header.index('Reason') if 'Reason' in header else len(header) - 1
+    counts = collections.Counter()
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if not any(v not in (None, '') for v in row) or str(row[0] or '').startswith(_GROUP_MARK):
+            continue
+        reason = _personless(row[reason_at])
+        group = (next((g for g, text in CHANGE_GROUPS if reason == text), None)
+                 or change_group(row[1], row[3], reason))
+        listed = re.match(r'(\d+) changes:', str(row[1] or ''))
+        counts[group] += int(listed.group(1)) if listed else 1
+    return [f'{text[:-1]} ({counts[g]} change{"s" if counts[g] > 1 else ""}).'
+            for g, text in CHANGE_GROUPS if counts[g]]
+
+
+def email_path(project: str) -> str:
+    """<project> email.txt, beside the review workbook."""
+    return os.path.join(os.path.dirname(review_path(project)), f'{project} email.txt')
+
+
+def write_email(project: str, lines) -> str:
+    """The message to the data provider as a text file (rebuilt on every run)."""
+    path = email_path(project)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write('\n'.join(lines).rstrip() + '\n')
+    return path
+
+
+# ── The two sheets a reader gets ────────────────────────────────────────────
+# Action_list: one short question per open point.  Changes Applied: one
+# sentence per correction (review_summary.py), the change-by-change record
+# hidden behind it (CHANGES_DETAIL).  A text edited in the workbook is kept on
+# the next run: each row holds the text it was given in a hidden column, and
+# a visible text that differs from it was edited.  A Changes Applied list
+# written by hand (its rows without a key) is kept as a whole.
+# The layout of a technical review as the team sends it (the polyester review,
+# 2026-08-28): the request, the datasets it concerns, the provider's response
+# -- the answer the next run applies -- and ecoinvent's.
+QUESTION_COLUMNS = ('#', 'feedback_ecoinvent', 'impacted_datasets', 'response_data_provider',
+                    'ecoinvent_response')
+QUESTION_HIDDEN = ('topic', 'question_generated', 'Proposed answer', 'choices', 'how_to_fix',
+                   'current_value', 'keys', 'Area', 'Issue', 'Item', 'Detail', 'Checklist check',
+                   'combined')
+# A row asking once what several points ask each ('the production volume of
+# all reference products'): its reply is read by the reviewer, never fanned
+# out to every point -- each needs its own value, given in the review window.
+COMBINED_HOW = 'One value per item: give each in the review window.'
+CORRECTION_COLUMNS = ('#', 'correction', 'impacted_datasets')
+CORRECTION_HIDDEN = ('key', 'generated')
+
+
+def _previous_texts(path: str) -> dict:
+    """The texts the review held: 'questions', the feedback rows [{keys,
+    shown, given, reply, answer, datasets}], and 'corrections' [(datasets,
+    shown, key, given)]."""
+    out = {'questions': [], 'corrections': []}
+    if not os.path.isfile(path):
+        return out
+    try:
+        wb = load_workbook(path, read_only=True)
+    except Exception:
+        return out
+
+    def rows(*names):
+        name = next((n for n in names if n in wb.sheetnames), None)
+        if not name:
+            return []
+        values = list(wb[name].iter_rows(values_only=True))
+        if not values:
+            return []
+        header = [str(v) if v is not None else '' for v in values[0]]
+        return [dict(zip(header, v)) for v in values[1:]]
+    for r in rows(ACTION_SHEET, OLD_ACTION_SHEET):
+        shown = _text(r.get('feedback_ecoinvent') or r.get('Question'))
+        if shown:
+            out['questions'].append({
+                'keys': _cell_keys(r.get('keys')), 'shown': shown,
+                'given': _text(r.get('question_generated')),
+                'reply': _text(r.get('ecoinvent_response')),
+                'answer': r.get('response_data_provider') or r.get('Answer') or r.get('your_fix'),
+                'datasets': _text(r.get('impacted_datasets') or r.get('Dataset'))})
+    for r in rows(CHANGES_SHEET):
+        text = _text(r.get('correction') or r.get('Correction'))
+        if text:
+            out['corrections'].append((_text(r.get('impacted_datasets') or r.get('Dataset')),
+                                       text, _text(r.get('key')), _text(r.get('generated'))))
+    wb.close()
+    return out
+
+
+def datasets_text(names: list, all_names: list) -> str:
+    """The datasets a row concerns: their names, one per line, in the order of
+    the review's datasets -- never "all datasets" (user, 2026-10-23)."""
+    names = set(n for n in names if n)
+    return '\n'.join([n for n in all_names if n in names] + sorted(names - set(all_names)))
+
+
+# Rows as high as their text: Excel does not size a row to the wrapped text of
+# an openpyxl workbook, so the height is set from the text -- its lines at the
+# column's width (about one character per width unit at Calibri 11), 15
+# points a line, at most Excel's 409.
+def fit_rows(ws, columns) -> None:
+    """Each row of `ws` (from row 2) as high as its text in `columns`."""
+    import math
+    widths = {c: (ws.column_dimensions[c].width or 10) for c in columns}
+    for row in range(2, ws.max_row + 1):
+        lines = 1
+        for c in columns:
+            text = ws[f'{c}{row}'].value
+            if text in (None, ''):
+                continue
+            chars = max(1, int(widths[c] * 1.1) - 1)
+            lines = max(lines, sum(max(1, math.ceil(len(part) / chars))
+                                   for part in str(text).split('\n')))
+        ws.row_dimensions[row].height = min(409, 15 * lines + 3)
+
+
+def write_questions(wb, actions: list, all_names: list, previous: dict, check_text) -> list:
+    """The feedback sheet: one row per open point, its request short and plain.
+    What the reviewer did in the sheet stays: a request reworded (its text
+    differs from the one the review gave it), rows merged into one (the row
+    holds the keys of several open points), a row added by hand (no key).
+    Returns [(number, datasets, request)] as written."""
+    import provider_message
+    before = previous['questions']
+
+    def owner(keys):
+        mine = set(keys)
+        return next((p for p in before if mine and p['keys'] and mine <= set(p['keys'])), None)
+    # A workbook of several activities: a point of one of them names it, not
+    # the workbook (Olive,TN's olive_datasets_TN_new holds four).
+    held = collections.defaultdict(set)
+    for a in actions:
+        if len(a['names']) == 1 and _text(a['finding'].activity):
+            held[a['names'][0]].update(a.get('activities') or [_text(a['finding'].activity)])
+    # Points of one kind asked once, as a reviewer writes them: 'the
+    # production volume of all reference products', not one row per product.
+    by_kind = collections.OrderedDict()
+    for a in actions:
+        by_kind.setdefault(a['issue'], []).append(a)
+    asked_once = {kind: (asked, group) for kind, group in by_kind.items()
+                  for asked in [provider_message.combined_request(kind, group)] if asked}
+    grouped, done = [], set()
+    for a in actions:
+        if a['issue'] not in asked_once:
+            grouped.append(a)
+            continue
+        if a['issue'] in done:
+            continue
+        done.add(a['issue'])
+        asked, group = asked_once[a['issue']]
+        keys = [k for g in group for k in _cell_keys(dict(zip(INPUT_COLUMNS, g['inputs'])).get('keys'))]
+        grouped.append({**a, 'combined': asked,
+                        'names': sorted({n for g in group for n in g['names']}),
+                        'activities': sorted({x for g in group for x in (g.get('activities') or [])}),
+                        'inputs': ['', '', '', COMBINED_HOW, '', '\n'.join(dict.fromkeys(keys))],
+                        'rows': [r for g in group for r in g['rows']]})
+    actions = grouped
+    several = {label for label, acts in held.items() if len(acts) > 1 and label not in acts}
+    rows, written, used, same = [], [], set(), {}
+    for a in actions:
+        inputs = dict(zip(INPUT_COLUMNS, a['inputs']))
+        keys = _cell_keys(inputs.get('keys'))
+        # What only the reviewer settles (spelling, Master Data's own values,
+        # a crop family without a profile) is not asked of the provider.
+        if provider_message._internal(str(a['issue'])) and not getattr(a['finding'], 'origin', ''):
+            continue
+        topic, given = a.get('combined') or provider_message.question(
+            {'issue': a['issue'], 'finding': a['finding'], 'datasets': a['names']})
+        if not _text(given):
+            continue
+        given = provider_message.feedback_text(topic, given)
+        names = (a.get('activities') or a['names']) if len(a['names']) == 1 \
+            and a['names'][0] in several else a['names']
+        text, reply, datasets = given, '', datasets_text(names, all_names)
+        answer = inputs.get('your_fix')
+        p = owner(keys)
+        if p is not None and id(p) in used:
+            continue                            # merged into a row already written
+        edited = p is not None and bool(p['shown']) and p['shown'] != p['given']
+        if p is not None:
+            used.add(id(p))
+            reply, answer = p['reply'], answer or p['answer']
+            if edited:
+                text = p['shown']
+            if len(p['keys']) > len(keys):      # rows merged into one
+                keys, datasets = p['keys'], p['datasets'] or datasets
+        # The same request, for the same current value and proposed answer:
+        # one row for all its datasets, as a reviewer writes it.
+        twin = (given, _text(inputs.get('proposed_fix')), _text(inputs.get('choices')),
+                _text(inputs.get('current_value')))
+        if not edited and twin in same:
+            row = rows[same[twin]]
+            row[1] = '\n'.join(dict.fromkeys(row[1].split('\n') + datasets.split('\n')))
+            row[10] = '\n'.join(dict.fromkeys(row[10].split('\n') + keys))
+            row[2] = row[2] or answer
+            row[3] = row[3] or reply
+            continue
+        if not edited:
+            same[twin] = len(rows)
+        rows.append([text, datasets, answer, reply,
+                     topic, given, inputs.get('proposed_fix'), inputs.get('choices'),
+                     inputs.get('how_to_fix'), inputs.get('current_value'), '\n'.join(keys),
+                     a['area'], a['issue'], a['item'], a['detail'],
+                     '\n'.join(dict.fromkeys(f'• {check_text(t, n)}' for t, n in a['rows'])),
+                     'yes' if a.get('combined') else ''])
+    # Rows written by hand: kept, after the review's own.
+    for p in before:
+        if not p['keys']:
+            rows.append([p['shown'], p['datasets'], p['answer'], p['reply'], '', 'written by hand',
+                         '', '', '', '', '', '', '', '', '', '', ''])
+    rows = [[number] + r for number, r in enumerate(rows, 1)]
+    written = [(r[0], r[2], r[1]) for r in rows]
+    header = list(QUESTION_COLUMNS + QUESTION_HIDDEN)
+    ws = _sheet(wb, ACTION_SHEET, header,
+                [[('' if v is None else v) for v in r] for r in rows],
+                [5, 90, 40, 45, 45] + [30] * len(QUESTION_HIDDEN),
+                input_columns=('response_data_provider',), freeze='B2')
+    for name in QUESTION_HIDDEN:
+        ws.column_dimensions[get_column_letter(header.index(name) + 1)].hidden = True
+    ws.auto_filter.ref = f'A1:{get_column_letter(len(QUESTION_COLUMNS))}{ws.max_row}'
+    fit_rows(ws, [get_column_letter(i) for i in range(1, len(QUESTION_COLUMNS) + 1)])
+    return written
+
+
+def write_corrections(wb, project: str, datasets: list, labels: dict, history,
+                      previous: dict) -> list:
+    """Changes Applied: the corrections in a few sentences per dataset.
+    Returns [(datasets, sentence)] as written."""
+    import review_summary
+    all_names = [labels.get(d, d) for d in datasets]
+    by_hand = [c for c in previous['corrections'] if not c[2]]
+    rows = []
+    if by_hand:
+        rows = [(names, text, '', '') for names, text, _key, _given in by_hand]
+    else:
+        edited = {(d, k): text for d, text, k, given in previous['corrections']
+                  if k and text != given}
+        for dataset in datasets:
+            label = labels.get(dataset, dataset)
+            for key, given in review_summary.corrections_keyed(project, dataset, history):
+                rows.append((label, edited.get((label, key), given), key, given))
+        # The same sentence for every dataset: one row, naming them all.
+        same = collections.Counter(text for _d, text, _k, _g in rows)
+        merged, seen = [], set()
+        for d, text, key, given in rows:
+            if same[text] == len(all_names) > 1:
+                if text in seen:
+                    continue
+                seen.add(text)
+                d = datasets_text(all_names, all_names)
+            merged.append((d, text, key, given))
+        rows = merged
+    if CHANGES_SHEET in wb.sheetnames:
+        del wb[CHANGES_SHEET]
+    header = list(CORRECTION_COLUMNS + CORRECTION_HIDDEN)
+    ws = _sheet(wb, CHANGES_SHEET, header,
+                [[i, text, d, key, given] for i, (d, text, key, given) in enumerate(rows, 1)],
+                [5, 110, 40, 20, 20], freeze='B2')
+    for name in CORRECTION_HIDDEN:
+        ws.column_dimensions[get_column_letter(header.index(name) + 1)].hidden = True
+    ws.auto_filter.ref = f'A1:{get_column_letter(len(CORRECTION_COLUMNS))}{ws.max_row}'
+    fit_rows(ws, [get_column_letter(i) for i in range(1, len(CORRECTION_COLUMNS) + 1)])
+    return [(d, text) for d, text, _k, _g in rows]
+
+
 def _fold_deleted(wb, project: str, labels: dict) -> int:
     """What any step removed from the datasets, as Changes Applied rows: the
     content in Old value, "(deleted)" as New value, why in Reason (which step
@@ -1050,10 +1636,11 @@ def _fold_deleted(wb, project: str, labels: dict) -> int:
     Returns how many."""
     from config_new_datasets import read_deletions
     entries = read_deletions(_model().meta_output_dir(project, create=False))
-    ws = wb[CHANGES_SHEET]
+    ws = wb[CHANGES_DETAIL if CHANGES_DETAIL in wb.sheetnames else CHANGES_SHEET]
+    drop_checklist_column(ws)
     for e in entries:
         ws.append([labels.get(e.get('dataset'), os.path.splitext(str(e.get('dataset', '')))[0]),
-                   f"{e.get('sheet', '')} (deleted)", str(e.get('deleted', '')), '(deleted)', '',
+                   f"{e.get('sheet', '')} (deleted)", str(e.get('deleted', '')), '(deleted)',
                    str(e.get('reason', ''))])
     return len(entries)
 
@@ -1124,6 +1711,7 @@ def write_review(project: str, findings: list, corrections: list = (),
                 'severity': group['severity'], 'area': area_of(sample),
                 'issue': group['kind'], 'item': item, 'detail': '\n'.join(detail),
                 'datasets': _compact(own), 'n': len(own), 'names': own, 'finding': sample,
+                'activities': sorted({_text(f.activity) for f in members if _text(f.activity)}),
                 'rows': list(dict.fromkeys(cell for f in members for cell in finding_rows(f))),
                 'inputs': [sample.proposal, model.render_choices(sample),
                            next((typed[k] for k in keys if k in typed), ''),
@@ -1181,7 +1769,7 @@ def write_review(project: str, findings: list, corrections: list = (),
                                     for t, n in checklist if t == 'agri'},
             'hotspots': hotspots.get(dataset, []),
             'flow_checks': flow_checks.get(dataset, []),
-            'changes': [dict(zip(('field', 'old_value', 'new_value', 'checklist_row', 'reason'),
+            'changes': [dict(zip(('field', 'old_value', 'new_value', 'reason'),
                                  _skill_change(row, labels)[1:]))
                         for _, row in log.iterrows()],
         })
@@ -1189,10 +1777,17 @@ def write_review(project: str, findings: list, corrections: list = (),
     # 'full': the datasets by name (dataset_label), not D1..Dn.
     data = skill.build(results, CHECKLIST_FILE, 'full')
     path = review_path(project)
+    # The texts the review held, so that one edited in the workbook stays.
+    previous = _previous_texts(path)
     skill.write_workbook(data, _writing_path(path))   # built aside, swapped in when whole
 
     # ── The additions: answer columns, Corrections, All findings, the log ──
     wb = load_workbook(_writing_path(path))
+    # The skill's change-by-change list: the hidden record behind the
+    # corrections Changes Applied states in sentences (write_corrections).
+    if CHANGES_SHEET in wb.sheetnames:
+        wb[CHANGES_SHEET].title = CHANGES_DETAIL
+        drop_checklist_column(wb[CHANGES_DETAIL])
     # The overview's "Source file" is the workbook itself (the skill puts the
     # label there, which is now the dataset's name).
     ws = wb['Activities overview']
@@ -1219,7 +1814,7 @@ def write_review(project: str, findings: list, corrections: list = (),
     # The skill's per-checklist-item list and its checklist matrix repeat the
     # Action_list item by item: the Action_list is the livestock skill's, one
     # row per distinct error, and the only one written (SHEET_ORDER).
-    for name in (ACTION_SHEET, 'Checklist status') + OLD_SHEETS:
+    for name in (ACTION_SHEET, OLD_ACTION_SHEET, 'Checklist status') + OLD_SHEETS:
         if name in wb.sheetnames:
             del wb[name]
     ws = wb['Verdict']
@@ -1230,24 +1825,15 @@ def write_review(project: str, findings: list, corrections: list = (),
             line = line.replace('Specific items', ACTION_SHEET)
             ws.cell(r, 1, line)
 
-    header = ['#', 'Severity', 'Area', 'Issue', 'Item', 'Detail', 'Datasets', 'n',
-              'Checklist check', *INPUT_COLUMNS]
-    ws = _sheet(wb, ACTION_SHEET, header,
-                [[a['#'], a['severity'], a['area'], a['issue'], a['item'], a['detail'],
-                  a['datasets'], a['n'],
-                  '\n'.join(dict.fromkeys(f'• {check_text(t, n)}' for t, n in a['rows'])),
-                  *[('' if v is None else v) for v in a['inputs']]] for a in actions],
-                [6, 10, 11, 34, 30, 60, 34, 5, 50, 30, 40, 30, 40, 26, 26],
-                input_columns=('your_fix',), freeze='E2')
-    for r, a in enumerate(actions, 2):
-        ws.cell(r, 2).fill = fill(SEV_FILL.get(a['severity'], 'FFFFFF'))
-    for name in ('current_value', 'keys'):
-        ws.column_dimensions[get_column_letter(header.index(name) + 1)].hidden = True
+    # The open points, one short question each (write_questions).
+    questions = write_questions(wb, actions, sorted(labels.values()), previous, check_text)
 
     # What was deleted is a change like any other: in Changes Applied.
     deleted_count = _fold_deleted(wb, project, labels)
     _write_register_sheet(wb, register)
     _write_decisions_sheet(wb, decision_rows)
+    # The corrections, a few sentences per dataset (write_corrections).
+    corrections = write_corrections(wb, project, datasets, labels, history, previous)
 
     ws = _sheet(wb, LOG_SHEET, list(LOG_COLUMNS),
                 history.reindex(columns=list(LOG_COLUMNS)).fillna('').astype(str).values.tolist(),
@@ -1257,9 +1843,9 @@ def write_review(project: str, findings: list, corrections: list = (),
     # How to answer, at the end of the verdict.
     ws = wb['Verdict']
     ws.append([''])
-    ws.append(['How to answer: type in the yellow `your_fix` column of the Action_list (one '
+    ws.append(['How to answer: type in the yellow Answer column of the Action_list (one '
                'answer covers every dataset on the row; a number picks from `choices`; "yes" '
-               'takes the proposed fix). Decisions are rows of the Action_list too: pick a '
+               'takes the proposed answer). Decisions are rows of the Action_list too: pick a '
                f'choice, or type "{model.DECISION_TO_PROVIDER}" to put the point in the message '
                'to the provider. Then re-check (or run the pipeline) and the answers are '
                'applied; each one is logged in Changes Applied, which lists everything done to '
@@ -1275,12 +1861,9 @@ def write_review(project: str, findings: list, corrections: list = (),
     # The message to the data provider, on top of the verdict: what was
     # corrected and what is still needed, ready to copy into an email.
     import provider_message
-    message = provider_message.lines(
-        project,
-        [{'issue': a['issue'], 'severity': a['severity'], 'datasets': a['names'],
-          'finding': a['finding']} for a in actions],
-        listed, labels,
-        {d: provider_message.own_products(_read_dataset(project, d)) for d in datasets})
+    message = provider_message.email(project, sorted(labels.values()), corrections, questions)
+    # The email as a text file beside the review, ready to send.
+    write_email(project, message)
     # One cell, so it is copied in one go.
     ws = wb['Verdict']
     ws.insert_rows(1, amount=4)
@@ -1324,6 +1907,10 @@ def write_review(project: str, findings: list, corrections: list = (),
     # The skill's look: its sheet order, white-on-blue headers.
     for index, name in enumerate(n for n in SHEET_ORDER if n in wb.sheetnames):
         wb.move_sheet(name, offset=index - wb.sheetnames.index(name))
+    # Excel opens on the first sheet: the Action_list, not a hidden one.
+    wb.active = wb.sheetnames.index(ACTION_SHEET)
+    for ws in wb.worksheets:
+        ws.sheet_view.tabSelected = ws.title == ACTION_SHEET
     for ws in wb.worksheets:
         if ws.sheet_state == 'visible' and ws.title != 'Verdict':
             _style_header(ws)

@@ -3,6 +3,7 @@ fo_name,crop_geography,fo_db_geography
 "application of plant protection product, by field sprayer",CA,GLO
 "application of plant protection product, by field sprayer",IT,GLO
 "application of plant protection product, by field sprayer",TN,GLO
+combine harvesting,AT,GLO
 combine harvesting,CA,GLO
 combine harvesting,IT,GLO
 "combine harvesting, soybean",BR-PR,GLO

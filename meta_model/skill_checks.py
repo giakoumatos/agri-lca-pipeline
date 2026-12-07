@@ -74,6 +74,164 @@ ROW_COMMENT_AMOUNTS = '69 (Checks) / 8 (agri)'
 CHECKED_ROWS = (ROW_UNCERTAINTY, ROW_MANDATORY, ROW_PRICE, ROW_EQUATIONS, ROW_UNIT,
                 ROW_PROPERTY_VALUES, ROW_EXCHANGES, ROW_FORMULA, ROW_AIR, ROW_ORPHAN)
 
+# ── The same flow in the same place more than once: one row ───────────────
+# ecoinvent takes one exchange per flow and place (group, compartment,
+# subcompartment, activity link).  Rows the data give separately -- enteric
+# and manure methane, direct and induced nitrous oxide -- are added up into
+# one, and its comment keeps the breakdown: each part's amount and what it
+# is, from the part's own comment.  A part whose comment does not say what it
+# is stays a question (KIND_PART), answered "part 1: ...; part 2: ...".
+KIND_DUPLICATE = 'flow entered more than once'
+KIND_PART = 'part of a merged flow not described'
+_DUPLICATE_KEY = ('activityName', 'group', 'name', 'compartment', 'subcompartment',
+                  'activityLink_activityName', 'activityLink_geography')
+_FORMULA_COLUMNS = ('mathematicalRelation', 'variableName', 'PV_mathematicalRelation',
+                    'PV_variableName')
+NOT_DESCRIBED = 'not described in the data'
+# A sentence that only converts an amount ("Per kg of raw cashmere: 2420.37 kg
+# for the herd's year, ..."): it says how much, not what the part is.
+_CONVERSION_RE = re.compile(r'(?:^|(?<=[.;]\s))(?:per (?:kg|unit|ha|hectare)\b|converted\b)'
+                            r'(?:[^.]|\.(?=\d))*(?:\.(?=\s|$)|$)', re.I)
+_PART_LABEL_RE = re.compile(r'part\s*(\d+)\s*[:=]\s*([^;\n]+)', re.I)
+
+
+def _place(row) -> str:
+    return '/'.join(k for k in (_text(row.get('compartment')), _text(row.get('subcompartment')))
+                    if k) or _text(row.get('group'))
+
+
+def part_column(exchange_prefix: str, row) -> str:
+    """The column a merged flow's parts are asked about: the flow and its place."""
+    return f'{exchange_prefix}{_text(row.get("name"))} :: {_place(row)}'
+
+
+def part_labels(answer) -> dict:
+    """{part number: what it is} from "part 1: enteric fermentation; part 2: ..."."""
+    return {int(n): text.strip().rstrip('.') for n, text in _PART_LABEL_RE.findall(str(answer or ''))
+            if text.strip() and '«' not in text}
+
+
+def _describe_part(comment: str) -> tuple:
+    """(what the part is, the conversion note) from its comment."""
+    conversion = ' '.join(m.group(0).strip() for m in _CONVERSION_RE.finditer(comment))
+    what = _CONVERSION_RE.sub('', comment).strip(' .;')
+    return what, conversion
+
+
+def merge_duplicate_flows(sheets: dict, dataset: str, project: str, applied: dict, rejected,
+                          Finding, exchange_prefix: str = 'exchange:', settled=None) -> list:
+    """Each flow entered more than once in the same place made one row, its
+    amount the sum and its comment the breakdown.  Rows with a formula or a
+    variable name are left as they are and reported (a formula may read one
+    of them).  `settled`: {(column, kind): answer}, the parts described in the
+    review."""
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or 'name' not in exchanges.columns:
+        return []
+    settled = settled or {}
+    findings, groups = [], collections.OrderedDict()
+    for idx, row in exchanges.iterrows():
+        if _text(row.get('name')):
+            groups.setdefault(tuple(_text(row.get(c)) for c in _DUPLICATE_KEY), []).append(idx)
+    drop = []
+    for key, indices in groups.items():
+        if len(indices) < 2:
+            continue
+        rows = [exchanges.loc[i] for i in indices]
+        first, name, activity = rows[0], key[2], key[0]
+        unit = _text(first.get('unitName'))
+        where = _place(first)
+        amounts = [_number(r.get('amount')) or 0.0 for r in rows]
+        listed = ', '.join(_text(r.get('amount')) for r in rows)
+        column = exchange_prefix + name
+        fix_key = f'{project}||{dataset}|{column}|{KIND_DUPLICATE}'
+        formula = any(_text(r.get(c)) for r in rows for c in _FORMULA_COLUMNS if c in exchanges.columns)
+        units = {_text(r.get('unitName')) for r in rows}
+        # A fertiliser given once as N and once as P2O5: two nutrients, not
+        # two parts of one amount (the multinutrient step names each).
+        from config_new_datasets import declared_nutrient
+        nutrients = {declared_nutrient(r.get('comment')) for r in rows} - {None}
+        if formula or len(units) > 1 or len(nutrients) > 1 or rejected(fix_key):
+            why = ('a formula or variable name refers to one of them' if formula else
+                   f'they are in different units ({", ".join(sorted(units))})' if len(units) > 1
+                   else f'their comments give different nutrients ({", ".join(sorted(nutrients))})'
+                   if len(nutrients) > 1 else 'the merge is set to apply = no')
+            findings.append(Finding(
+                dataset, activity, column, f'{len(rows)} rows in {where} (amounts {listed})',
+                f'one row of {sum(amounts):.6g} {unit}', KIND_DUPLICATE, False,
+                'ACCEPTABLE_FOR_NOW',
+                f'The same flow in the same place more than once; not added up, as {why}. '
+                f'Say in the comment what each row is, then make them one row.',
+                ROW_EXCHANGES, project, '', ()))
+            continue
+        labels = part_labels(settled.get((part_column(exchange_prefix, first), KIND_PART)))
+        parts, undescribed = [], []
+        for i, (row, amount) in enumerate(zip(rows, amounts), 1):
+            what, conversion = _describe_part(_text(row.get('comment')))
+            what = labels.get(i) or what
+            if not what:
+                what = NOT_DESCRIBED
+                undescribed.append(f'part {i} ({amount:.6g} {unit})')
+            parts.append(f'Part {i} ({amount:.6g} {unit}): {what}.'
+                         + (f' {conversion}' if conversion else ''))
+        total = sum(amounts)
+        base = max(range(len(rows)), key=lambda i: abs(amounts[i]))
+        keep = indices[base]
+        comment = (f'The sum of {len(rows)} parts, {total:.6g} {unit} '
+                   f'(the uncertainty is that of the largest, part {base + 1}). ' + ' '.join(parts))
+        if exchanges['comment'].dtype != object:
+            exchanges['comment'] = exchanges['comment'].astype(object)
+        exchanges.at[keep, 'amount'] = total
+        exchanges.at[keep, 'comment'] = comment
+        drop += [i for i in indices if i != keep]
+        applied[fix_key] = (f'{len(rows)} rows of {name} in {where} ({listed}) made one row of '
+                            f'{total:.6g} {unit}, the breakdown in its comment', dataset)
+        findings.append(Finding(
+            dataset, activity, column, f'{len(rows)} rows in {where} (amounts {listed})',
+            f'one row of {total:.6g} {unit}', KIND_DUPLICATE, True, 'WARNING',
+            f'The same flow in the same place was entered {len(rows)} times; ecoinvent takes one '
+            f'row per flow and place. Added up into one row of {total:.6g} {unit}, its comment '
+            f'giving each part.', ROW_EXCHANGES, project, '', ()))
+        if undescribed:
+            findings.append(Finding(
+                dataset, activity, part_column(exchange_prefix, first),
+                f'{", ".join(undescribed)} {NOT_DESCRIBED}', 'what each part is, with its source',
+                KIND_PART, False, 'ACCEPTABLE_FOR_NOW',
+                f'{name} ({where}) was given as {len(rows)} separate rows, now added up into '
+                f'one. The comment says what each part is, but the data do not say it for '
+                f'{", ".join(undescribed)}: name it (for example enteric fermentation and manure '
+                f'management, or direct and induced emissions) with its source.',
+                ROW_EXCHANGES, project,
+                '; '.join(f'part {i}: «what it is»' for i in range(1, len(rows) + 1)), ()))
+    if drop:
+        exchanges.drop(index=drop, inplace=True)
+    return findings
+
+
+def apply_part_labels(sheets: dict, column: str, value) -> tuple:
+    """An answer naming the parts of a merged flow: written into its comment
+    where the merge has already been made; otherwise the merge takes it."""
+    labels = part_labels(value)
+    if not labels:
+        return False, f'{value!r}: answer "part 1: what it is; part 2: ..."'
+    exchanges = sheets.get('exchanges')
+    flow, _, where = column.split(':', 1)[1].partition(' :: ')
+    done = []
+    if exchanges is not None and not exchanges.empty:
+        for idx, row in exchanges.iterrows():
+            if _text(row.get('name')) != flow.strip() or _place(row) != where.strip():
+                continue
+            text = _text(row.get('comment'))
+            for n, label in labels.items():
+                text, hits = re.subn(rf'(Part {n} \([^)]*\): ){re.escape(NOT_DESCRIBED)}',
+                                     lambda m: m.group(1) + label, text)
+                if hits:
+                    done.append(n)
+            exchanges.at[idx, 'comment'] = text
+    return True, (f'parts {", ".join(map(str, sorted(set(done))))} of {flow.strip()} described'
+                  if done else 'taken when the parts are added up')
+
+
 # Unit conversions an amount can take when its unit is not Master Data's:
 # (from, to) -> factor.  Only exact ones; anything else is the wrong flow.
 UNIT_FACTORS = {
@@ -816,25 +974,8 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict,
                        'default -- yes sets the Master Data values. Not overwritten on its own: '
                        'it may be real data.', ROW_PROPERTY_VALUES, proposal='; '.join(defaults))
 
-    # ── The same flow entered twice (69-71).
-    keys = {}
-    for idx, row in rows:
-        key = tuple(_text(row.get(c)) for c in (
-            'activityName', 'group', 'name', 'compartment', 'subcompartment',
-            'activityLink_activityName', 'activityLink_geography'))
-        keys.setdefault(key, []).append(row)
-    for key, items in keys.items():
-        if len(items) > 1:
-            where = '/'.join(k for k in key[3:5] if k) or key[1]
-            amounts = ', '.join(_text(r.get('amount')) for r in items)
-            total = sum(_number(r.get('amount')) or 0.0 for r in items)
-            report(exchange_prefix + key[2], f'{len(items)} rows in {where} (amounts {amounts})',
-                   f'one row of {total:.6g} {_text(items[0].get("unitName"))}',
-                   'flow entered more than once', 'ACCEPTABLE_FOR_NOW',
-                   'The same flow in the same place more than once -- usually an '
-                   'undocumented split (enteric and manure methane, say). Document the split '
-                   'in the comment, then merge; not merged automatically, since merging '
-                   'loses the split.', ROW_EXCHANGES)
+    # ── The same flow entered twice (69-71): made one row before the checks
+    # (merge_duplicate_flows), or reported there when it could not be.
 
     # ── Template instruction text left in a data cell: blanked (one answer).
     for sheet_name in ('exchanges', 'properties', 'parameters', 'meta'):

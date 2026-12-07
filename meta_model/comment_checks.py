@@ -8,6 +8,15 @@ comments), the properties and the parameters.
 
   text repeated in a comment          a sentence written twice in one cell --
                                       the repeat removed and logged
+  text repeated in other words        a sentence saying nothing another
+                                      sentence of the cell does not ("the
+                                      SALCA heavy metals model is followed"
+                                      after the sentence citing it) --
+                                      removed and logged
+  text repeated in another comment    the same across the meta sheet's fields
+                                      (the included activities aside): taken
+                                      out of the general comment, else of the
+                                      later field, and logged
   possible misspelling in a comment   a word in no dictionary (English, the
                                       Master Data's names, the dataset's own
                                       names, config/spelling_words.txt), or a
@@ -41,6 +50,8 @@ import functools
 import pandas as pd
 
 KIND_REPEATED = 'text repeated in a comment'
+KIND_RESTATED = 'text repeated in other words'
+KIND_RESTATED_ACROSS = 'text repeated in another comment'
 KIND_GARBLED = 'garbled characters in a comment'
 KIND_FULL_STOP = 'prose without a final full stop'
 KIND_SPELLING = 'possible misspelling in a comment'
@@ -53,13 +64,19 @@ KIND_NO_COMMENT = 'exchange without a comment'
 # Answered by a replacement in the cell, kept and made again on every run.
 ANSWER_KINDS = (KIND_SPELLING, KIND_CALCULATION, KIND_FIGURE, KIND_ZERO, KIND_SOURCE)
 # The reviewer's to settle, not the data provider's.
-INTERNAL_KINDS = (KIND_REPEATED, KIND_GARBLED, KIND_FULL_STOP, KIND_SPELLING)
+INTERNAL_KINDS = (KIND_REPEATED, KIND_RESTATED, KIND_RESTATED_ACROSS, KIND_GARBLED,
+                  KIND_FULL_STOP, KIND_SPELLING)
 
 ROW_FIGURES = '69 (Checks)'                  # the amount justified in the comment
 ROW_COMMENT = '75 (Checks) / 16 (agri)'      # the comment explains the amount
 ROW_SOURCE = '57 (Checks) / 80 (Checks)'     # the literature source cited
 
 CELL_PREFIX = 'comment cell:'
+# A part's figure in the comment of a flow merged from several rows.
+_PART_FIGURE_RE = re.compile(r'\bPart \d+ \([^)]*\)'
+                             # The value a correction replaced, as its comment keeps it
+                             # ("Master Data value (the dataset had 0.84 kg)").
+                             r'|\(the dataset had [^)]*\)')
 _SEP = ' :: '
 KEEP = 'keep'
 
@@ -178,7 +195,8 @@ def parse_address(column: str) -> tuple | None:
 
 
 def describe(column: str) -> str:
-    """A comment cell as a reader names it: 'the comment of "Water" (air / ...)'."""
+    """A comment cell as a reader names it: 'the comment on "Nitrate" to
+    ground water'."""
     parsed = parse_address(column)
     if not parsed:
         return str(column)
@@ -189,11 +207,32 @@ def describe(column: str) -> str:
     what = 'comment' if cell_column == 'comment' else cell_column.lower()
     if sheet == 'exchanges':
         name, _, place = key.partition(_SEP)
-        return f'the {what} of "{name}"' + (f' ({place})' if place else '')
+        return f'the {what} on "{name}"' + (f' {place_words(place)}' if place else '')
     if sheet == 'properties':
         name, _, prop = key.partition(_SEP)
-        return f'the {what} of the {prop} of "{name}"'
-    return f'the {what} of the parameter "{key}"'
+        return f'the {what} on the {prop} of "{name}"'
+    return f'the {what} on the parameter "{key}"'
+
+
+# Subcompartments that add nothing a reader needs to the compartment.
+_PLAIN_AIR = ('non-urban air or from high stacks', 'urban air close to ground', 'unspecified',
+              'lower stratosphere + upper troposphere', 'indoor')
+
+
+def place_words(place: str) -> str:
+    """'water / ground-' as a reader says it: 'to ground water'; '' for a
+    resource or a place that does not read."""
+    compartment, _, sub = (p.strip() for p in str(place).partition('/'))
+    if not compartment or compartment == 'natural resource':
+        return ''
+    if compartment == 'air' or not sub or sub in _PLAIN_AIR:
+        return f'to {compartment}'
+    if sub.startswith('ground-'):
+        return 'to ground water' + (' (long-term)' if 'long-term' in sub else '')
+    if compartment == 'soil':
+        return 'to ' + {'agricultural': 'agricultural soil', 'forestry': 'forest soil',
+                        'industrial': 'industrial soil'}.get(sub, f'soil ({sub})')
+    return f'to {sub}'
 
 
 def _targets(sheets: dict, column: str, activity: str = '') -> list:
@@ -307,6 +346,160 @@ def without_repeats(text: str) -> tuple:
         if kept or not line.strip():
             lines.append(' '.join(kept) if kept else line)
     return ('\n'.join(lines).strip() if repeats else text), repeats
+
+
+# Words that say nothing of their own: what is left of a sentence without
+# them is what it states.
+_FILLER = frozenset('''a an the and or of in on at to by as be is are was were has have had been
+being with from that this these those which what who its their there here into onto upon also
+however therefore consequently thus then than but not nor any all each such both either per via
+other others same according indicated follow follows followed use uses used using apply applied
+considered adopted taken based derived given carried out made done it data value values for about
+between during while where when can may will would should very only'''.split())
+# A run-on "sentence" of a whole paragraph holds most words of any other.
+_RESTATE_MAX_WORDS = 40
+# Fewer words than this is a fragment ("minor citrus fruit."), not a statement.
+_RESTATE_MIN_WORDS = 4
+# A reference list ("References:", "Here below are the references cited:")
+# and its entries: a full reference stays wherever it is cited.
+_REFERENCE_LIST_RE = re.compile(r'\b(?:references?|referenecs|bibliography)\b[^.:]*:', re.I)
+_REFERENCE_RE = re.compile(r'https?://|www\.|\[(?:accessed|online)\b|\bavailable (?:from|at)\b'
+                           r'|\bdoi\b', re.I)
+# The meta prose the comparison across comments leaves alone: the
+# included activities have a form of their own ("This activity starts ...").
+ACROSS_COLUMNS = tuple(c for c in META_TEXT_COLUMNS if not c.startswith('includedActivities'))
+
+
+def _stem(word: str) -> str:
+    """A word cut to its first five letters, a plural's s off first:
+    "estimation", "estimated": "estim"; "zones", "zone": "zone"."""
+    word = word.lower()
+    if len(word) > 3 and word.endswith('s') and not word.endswith('ss'):
+        word = word[:-1]
+    return word[:5]
+
+
+def _gist(sentence: str) -> tuple:
+    """(words, figures) a sentence states: its words but the filler, each
+    stemmed, symbols and formulas kept ("Cd", "P2O5")."""
+    words = {_stem(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]*', sentence)
+             if (len(w) >= 3 or not w.islower()) and w.lower() not in _FILLER}
+    return frozenset(words), frozenset(re.findall(r'\d+(?:[.,]\d+)?', sentence))
+
+
+def _restates(gist: tuple, other: tuple) -> bool:
+    """A sentence states nothing the other does not: every word and figure of
+    it is the other's."""
+    (words, figures), (other_words, other_figures) = gist, other
+    return (len(words) >= _RESTATE_MIN_WORDS and len(other_words) <= _RESTATE_MAX_WORDS
+            and words <= other_words and figures <= other_figures)
+
+
+def _house_sentence(column: str, sentence: str) -> bool:
+    """A sentence the model writes itself and would write again: the general
+    comment's opening and yield, the pesticide emissions' method."""
+    import meta_spec
+    return ((column == 'generalComment' and sentence.startswith(('This dataset represents',
+                                                                 'Yield:')))
+            or meta_spec.is_pesticide_emission_sentence(sentence))
+
+
+def _restated_in(texts: list, across: bool = False) -> tuple:
+    """The sentences of [(column, text)] that only say again what another
+    sentence of them says, in other words or the same -- `across`, only what
+    a sentence of another text says.  Returns ([text with them taken out],
+    [[(sentence taken out, the sentence that says it, its column)] per
+    text]).  Of two that say the same, the one in the general comment goes --
+    the summary, the other field says it where it belongs -- else the later
+    one.  A reference, a sentence the model writes itself and the last
+    sentence of a text are never taken out."""
+    # (text no, line no, sentence, compared at all, may be taken out)
+    items = []
+    for t, (column, text) in enumerate(texts):
+        listed = False
+        for n, line in enumerate(str(text).split('\n')):
+            for sentence in _sentences(line) or ([line] if line.strip() else []):
+                listed = listed or bool(_REFERENCE_LIST_RE.search(sentence))
+                compared = not listed and not _REFERENCE_RE.search(sentence)
+                items.append((t, n, sentence, compared,
+                              compared and not _house_sentence(column, sentence)))
+    gists = [_gist(item[2]) for item in items]
+
+    def goes_first(j, i) -> bool:
+        """j, not i, goes of two that say the same."""
+        (tj, *_), (ti, *_) = items[j], items[i]
+        if tj == ti:
+            return j > i
+        general = [texts[tj][0] == 'generalComment', texts[ti][0] == 'generalComment']
+        return general[0] if any(general) else tj > ti
+
+    def sayers(j):
+        """The sentences left that say all j says."""
+        tj, _n, sentence, _c, _r = items[j]
+        return [i for i, (ti, _m, other, compared, _r) in enumerate(items)
+                if i != j and i not in out and compared
+                and not (ti == tj and (across or other == sentence))
+                and _restates(gists[j], gists[i])]
+
+    out = set()
+    for j, item in enumerate(items):
+        if item[4] and any(not _restates(gists[i], gists[j]) or goes_first(j, i)
+                           or not items[i][4] for i in sayers(j)):
+            out.add(j)
+    while True:
+        before = set(out)
+        # A text is never emptied; nothing goes that is said nowhere else now.
+        for t in range(len(texts)):
+            mine = {k for k, item in enumerate(items) if item[0] == t}
+            if mine and mine <= out:
+                out -= mine
+        out = {j for j in out if sayers(j)}
+        if out == before:
+            break
+
+    new_texts, dropped = [], []
+    for t, (column, text) in enumerate(texts):
+        found = []
+        for j in sorted(k for k in out if items[k][0] == t):
+            i = sayers(j)[0]
+            found.append((items[j][2], items[i][2], texts[items[i][0]][0]))
+        dropped.append(found)
+        if not found:
+            new_texts.append(text)
+            continue
+        kept = []
+        for n, line in enumerate(str(text).split('\n')):
+            left = [s for k, (tk, nk, s, _c, _r) in enumerate(items)
+                    if tk == t and nk == n and k not in out]
+            if left or not line.strip():
+                kept.append(' '.join(left) if left else line)
+        new_texts.append('\n'.join(kept).strip())
+    return new_texts, dropped
+
+
+def restated(text: str) -> tuple:
+    """(text, [(sentence taken out, the sentence that says it)]): every
+    sentence that only says again, in other words, what another sentence of
+    the cell says -- "For the estimation of heavy metals, the SALCA heavy
+    metals model is followed." after "Emissions of heavy metals are estimated
+    according to ... the SALCA heavy metals model (Freiermuth, 2006) ..."."""
+    (new,), (dropped,) = _restated_in([('', text)])
+    return (new if dropped else text), [(gone, there) for gone, there, _c in dropped]
+
+
+def restated_across(row) -> dict:
+    """{column: (text, [(sentence taken out, the sentence that says it, its
+    column)])} of the meta prose of one activity: a sentence of one field
+    that only says again what a sentence of another field says.  Only the
+    fields that change."""
+    columns = [c for c in ACROSS_COLUMNS if _text(row.get(c))]
+    texts = [(c, _text(row.get(c))) for c in columns]
+    new, dropped = _restated_in(texts, across=True)
+    changed = {}
+    for (column, _text_), text, found in zip(texts, new, dropped):
+        if found:
+            changed[column] = (text, found)
+    return changed
 
 
 def _without_repeated_items(sentence: str) -> tuple:
@@ -559,7 +752,7 @@ def figures_in_unit(text: str, unit: str) -> list:
 # a percent sign read as /100; an operator: " x ", "×", "*", "/" before a
 # figure, "+".
 _TOKEN_RE = re.compile(r'(?<![A-Za-z\d.,])(?P<num>' + _FIGURE + r')(?![A-Za-z\d])(?:\s*(?P<pct>%))?'
-                       r'|(?P<op>\s[xX]\s|×|\*|/(?=\s*[\d(])|\+)')
+                       r'|(?P<op>\s[xX]\s|×|\*|/(?=\s*[\d(])|\+|\s[-−–]\s)')
 # Units with a digit ("m3", "CO2") between a figure and its operator.
 _UNIT_WITH_DIGIT_RE = re.compile(r'[A-Za-z]+\d+|[²³]')
 
@@ -597,10 +790,13 @@ def calculations(text: str) -> list:
             end = token.start()
         # An operator before the first figure: its left operand is no figure
         # ("Nex x 0.197").
-        if unknowns or not chain or re.search(r'(?:\s[xX]|×|\*|/|\+)\s*$',
+        if unknowns or not chain or re.search(r'(?:\s[xX]|×|\*|/|\+|\s[-−–])\s*$',
                                                left[:chain[0][1].start()]):
             continue
         if sum(kind == 'num' for kind, _t in chain) < 2:
+            continue
+        # "2023 - 2024" is a period, not a subtraction.
+        if re.search(r'\b(?:19|20)\d\d\s[-−–]\s(?:19|20)\d\d\b', left[chain[0][1].start():]):
             continue
         values, roundings = [], [stated[1]]
         for kind, token in chain:
@@ -622,7 +818,8 @@ def calculations(text: str) -> list:
 
 
 def _evaluate(items: list):
-    """a op b op c ..., multiplication and division before addition."""
+    """a op b op c ..., multiplication and division before addition and
+    subtraction."""
     terms, current = [], items[0]
     for op, value in zip(items[1::2], items[2::2]):
         if op in ('x', '×', '*'):
@@ -631,9 +828,9 @@ def _evaluate(items: list):
             if not value:
                 return None
             current /= value
-        else:                                     # '+'
+        else:                                     # '+', '-'
             terms.append(current)
-            current = value
+            current = -value if op in ('-', '−', '–') else value
     return sum(terms) + current
 
 
@@ -728,6 +925,30 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict, 
 
     vocabulary = _base_vocabulary() | dataset_vocabulary(sheets)
     published = _published_source(sheets)
+
+    # What one field of the meta sheet says again of another: out of the
+    # general comment, else of the later field.
+    meta = sheets.get('meta')
+    for index, row in (meta.iterrows() if meta is not None else ()):
+        on = _text(row.get('activityName')) or activity
+        for column, (new, found) in restated_across(row).items():
+            address = f'{CELL_PREFIX}meta.{column}'
+            key = f'{project}||{dataset}|{address}|{KIND_RESTATED_ACROSS}'
+            if rejected(key):
+                continue
+            if meta[column].dtype != object:
+                meta[column] = meta[column].astype(object)
+            meta.at[index, column] = new
+            said = '; '.join(f'"{gone}" only repeats what is already said in '
+                             f'{describe(CELL_PREFIX + "meta." + where)} ("{there}")'
+                             for gone, there, where in found)
+            applied[key] = (f'{describe(address)}: {len(found)} sentence(s) said in another '
+                            f'comment taken out', dataset)
+            report(address, '; '.join(gone for gone, _t, _w in found), 'each statement once',
+                   KIND_RESTATED_ACROSS, 'WARNING', f'In {describe(address)}, {said}; '
+                   + ('it was' if len(found) == 1 else 'they were') + ' taken out.', '',
+                   fixed=True, on=on)
+
     for cell in cells(sheets, activity):
         frame = sheets[cell.sheet]
         text = cell.text
@@ -760,6 +981,18 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict, 
                     f'{repeats} repeat(s) taken out',
                     f'The same sentence or list item stood more than once in '
                     f'{describe(cell.address)}; the repeats were taken out.')
+
+        # A sentence that only says again, in other words, what another says.
+        clean, dropped = restated(text)
+        if dropped:
+            said = '; '.join(f'"{gone}" repeats "{there}"' if len(dropped) > 1 else
+                            f'"{gone}" only repeats what "{there}" already says'
+                            for gone, there in dropped)
+            correct(KIND_RESTATED, clean, '; '.join(gone for gone, _ in dropped),
+                    'each statement once', f'{len(dropped)} sentence(s) saying the same '
+                    f'again taken out',
+                    f'In {describe(cell.address)}, {said}; '
+                    + ('it was' if len(dropped) == 1 else 'they were') + ' taken out.')
 
         # The meta sheet's prose ends with a full stop.
         if cell.sheet == 'meta' and re.search(r'[\w)\]"”]$', text):
@@ -804,7 +1037,10 @@ def run(sheets: dict, dataset: str, activity: str, project: str, applied: dict, 
             unit = _text(cell.row.get('unitName'))
             # A figure in the row's own unit a little off its amount.
             if amount and not kept(cell, KIND_FIGURE):
-                for written, value, _rounding in figures_in_unit(text, unit):
+                # The parts of a flow added up into one row (skill_checks.
+                # merge_duplicate_flows) are not its amount: "Part 2 (0.17 kg)".
+                for written, value, _rounding in figures_in_unit(_PART_FIGURE_RE.sub('', text),
+                                                                 unit):
                     off = abs(value / amount - 1)
                     place = max(_last_place(written), _last_place(repr(float(amount))))
                     if abs(value - amount) > place * 1.0001 and _FIGURE_FLOOR < off <= 0.10:

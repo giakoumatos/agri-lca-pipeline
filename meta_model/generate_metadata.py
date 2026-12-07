@@ -382,10 +382,18 @@ def generate_allocation_comment_multi(crop_name, ref_factor, ref_price_per_t,
     return text
 
 
+# A date is not a citation: "September 2022", "August-October 2024".
+_MONTHS_RE = re.compile(r'^(?:(?:January|February|March|April|May|June|July|August|September|'
+                        r'October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|'
+                        r'Dec)\.?-?)+$')
+
+
 def find_short_form_citations(text):
     pattern = r'[A-Z][a-zA-Z\-]+(?: (?:and|&|et al\.?) [A-Z][a-zA-Z\-]+)?,?\s*\(?(?:19|20)\d{2}\)?'
     found = set()
     for m in re.finditer(pattern, text):
+        if _MONTHS_RE.match(m.group(0).split()[0].rstrip(',')):
+            continue
         found.add(m.group(0).strip())
     return sorted(found)
 

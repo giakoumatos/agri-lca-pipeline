@@ -49,6 +49,7 @@ from config_new_datasets import (
     MULTINUTRIENT_OUTPUT_FILE as OUTPUT_FILEPATH,
     ALLOCATION_FACTORS,
     NUTRIENT_REFERENCE_PRODUCTS,
+    declared_nutrient,
     MASTER_DATA_LOOKUP_FILE,
     REVIEW_COLS,
     complete_sheet_schema,
@@ -172,6 +173,12 @@ def split_multinutrient_exchanges(exchanges_df: pd.DataFrame) -> pd.DataFrame:
 
         original_amount = row['amount']
         clean_name      = name.replace(' production', '')
+        # A row whose comment says its amount is one nutrient ("as N, from
+        # diammonium phosphate") is that nutrient already: one row, its
+        # amount as given -- never split by the fertiliser's composition.
+        declared = declared_nutrient(row.get('comment'))
+        if declared in factors:
+            factors = {declared: 1.0}
 
         for nutrient, factor in factors.items():
             if factor == 0:
@@ -188,6 +195,8 @@ def split_multinutrient_exchanges(exchanges_df: pd.DataFrame) -> pd.DataFrame:
             if 'variableName' in new_row.index:
                 new_row['variableName'] = None
             prefix = (
+                f'The amount is the {nutrient} the {clean_name} supplies, as the data state.'
+                if declared in factors else
                 'The amount of the compound reported in this specific flow '
                 'corresponds to its share from the original multinutrient composition.'
             )

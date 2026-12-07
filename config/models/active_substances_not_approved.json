@@ -1,0 +1,8 @@
+{
+  "_comment": "Active substances not approved in the EU. The comment of a pesticide input of this name says so (meta_model_new.not_approved_comment). Key: the flow name in lower case.",
+  "prochloraz": {
+    "name": "Prochloraz",
+    "not_approved_since": "31/12/2021",
+    "sources": "Implementing Regulation (EU) 2021/1450; EU Pesticides Database"
+  }
+}

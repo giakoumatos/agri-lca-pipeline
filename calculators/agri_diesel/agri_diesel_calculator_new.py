@@ -233,10 +233,37 @@ MAX_PASSES = 8
 _PASS_TOL = 1e-3    # amounts are stored to ~7 digits: 8 passes comes back as 8.000003
 
 
-def map_passes(passes: float) -> float | None:
+# Harvest and sowing of an annual crop cover the whole field at least once:
+# their pass count is never rounded below one.  Tree planting -- once in an
+# orchard's life -- is not sowing.  A perennial crop (an orchard, a vineyard,
+# a sown pasture, by the land it occupies) keeps the 0.5 floor: a stand sown
+# once in five years is sown on less than a hectare a year.
+_WHOLE_FIELD_FO = re.compile(r'harvest|^(?:sowing|planting)\b(?!\s+trees?\b)', re.IGNORECASE)
+_PERENNIAL_OCCUPATION = re.compile(r'^Occupation,\s*(?:permanent crop|pasture|grassland)',
+                                   re.IGNORECASE)
+
+
+def perennial_activities(df_exchanges: pd.DataFrame) -> set:
+    """(activityName, geography) of the activities that occupy perennial land."""
+    if 'name' not in df_exchanges.columns:
+        return set()
+    rows = df_exchanges[df_exchanges['name'].map(
+        lambda n: bool(_PERENNIAL_OCCUPATION.match(str(n).strip())))]
+    return {(str(a).strip(), str(g).strip())
+            for a, g in zip(rows.get('activityName', ()), rows.get('geography', ()))}
+
+
+def min_passes(fo_name: str, perennial: bool = False) -> float:
+    """The fewest passes the rounding gives a field operation."""
+    return 1 if not perennial and _WHOLE_FIELD_FO.search((fo_name or '').strip()) else 0.5
+
+
+def map_passes(passes: float, minimum: float = 0.5) -> float | None:
     """
     Round a continuous pass count to the nearest 0.5 increment (Fuel Project logic),
-    for every field operation.  Interim rule: a field-operation model with
+    for every field operation, and to no fewer than `minimum` (min_passes:
+    one for the harvest and sowing of an annual crop).  Interim rule: a
+    field-operation model with
     its own cases is to replace this.
     Mirrors yield.py:map_passes() from the original Fuel Project.
 
@@ -246,7 +273,7 @@ def map_passes(passes: float) -> float | None:
     if passes is None or (isinstance(passes, float) and np.isnan(passes)) or passes < 0:
         return None
     if passes < 0.75:
-        return 0.5
+        return max(0.5, minimum)
     elif passes <= 1.25:  return 1
     elif passes <= 1.75:  return 1.5
     elif passes <= 2.25:  return 2
@@ -1092,6 +1119,7 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
     df_exchanges = df_sheets.get('exchanges', pd.DataFrame()).copy()
     df_meta      = df_sheets.get('meta',      pd.DataFrame()).copy()
     yield_map    = build_yield_map(df_meta)
+    perennial    = perennial_activities(df_exchanges)
     print(f"   {len(df_exchanges)} exchange records, {len(df_meta)} meta records.")
     print(f"   Yield values extracted: {len(yield_map)}")
 
@@ -1242,6 +1270,13 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
         crop_yield = yield_map.get((crop_name, crop_geo))
         if crop_yield and crop_yield > 0:
             comment_passes = extract_fo_passes_from_comment(comment, fo_name)
+            # Read back from this calculator's own sentence, the count is an
+            # earlier rounding, not the provider's: the minimum holds for it.
+            minimum = min_passes(fo_name, (crop_name, crop_geo) in perennial)
+            if (comment_passes is not None and comment_passes < minimum and minimum > 0.5
+                    and extract_fo_passes_from_comment(
+                        _FO_APPLICATIONS_SENTENCE.sub('', comment), fo_name) is None):
+                comment_passes = minimum
             if comment_passes is not None and comment_passes > MAX_PASSES + _PASS_TOL:
                 passes_flagged.append((crop_name, fo_name, comment_passes, 'stated in comment'))
             if comment_passes is not None:
@@ -1252,7 +1287,7 @@ def main(_input_path=None, _output_path=None, _split_dir=None, _intensity_map=No
                     pass_rounding_applied += 1
                 pass_count_from_comment += 1
             else:
-                rounded_passes = map_passes(raw_amount * crop_yield)
+                rounded_passes = map_passes(raw_amount * crop_yield, minimum)
                 if rounded_passes is None and raw_amount * crop_yield > MAX_PASSES + _PASS_TOL:
                     passes_flagged.append((crop_name, fo_name, raw_amount * crop_yield,
                                            'amount x yield'))

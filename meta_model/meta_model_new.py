@@ -595,6 +595,12 @@ def has_irrigation_exchange(row, exchanges=None) -> bool:
     return True
 
 
+def is_livestock_row(row) -> bool:
+    """A meta row of animal production (skill_checks.is_livestock)."""
+    import skill_checks
+    return skill_checks.is_livestock({'meta': pd.DataFrame([dict(row)])})
+
+
 def water_regime_of(row, exchanges=None) -> str:
     """
     The water regime of a dataset, decided rather than guessed.
@@ -602,7 +608,10 @@ def water_regime_of(row, exchanges=None) -> str:
     What the dataset says about itself comes first.  Failing that, the
     inventory settles it: a crop that buys no irrigation is rainfed -- there
     is no third possibility, so this is never a choice to put to a human.
+    A herd has none: rainfed and irrigated are a crop's ('').
     """
+    if is_livestock_row(row):
+        return ''
     stated = spec.axis_value_in_text(dataset_prose(row), 'water_regime')
     if stated:
         return stated
@@ -1036,6 +1045,144 @@ def transformation_from_yield(sheets: dict, dataset: str, project: str, applied:
     return findings
 
 
+REFERENCE_PRODUCT_KIND = 'reference product missing'
+PRODUCTION_VOLUME_KIND = 'production volume missing'
+# A production system an activity's product carries: never taken from an
+# ecoinvent activity of another system ('wheat grain, organic' for a
+# conventional crop).
+_PRODUCTION_SYSTEMS = ('organic', 'swiss integrated production', 'integrated production')
+_ECOINVENT_PRODUCTS: dict = {}
+
+
+def ecoinvent_reference_product(activity: str) -> tuple:
+    """(product, unit, [ecoinvent activities]) of the ecoinvent activities
+    closest to `activity`: the same product part ('wheat grain production'),
+    the same production system, the most qualifiers in common.  ('', '', [])
+    when ecoinvent has none, or the closest disagree."""
+    if not _ECOINVENT_PRODUCTS:
+        from config_new_datasets import REFERENCE_PRODUCTS_FILE
+        try:
+            with open(REFERENCE_PRODUCTS_FILE, encoding='utf-8') as fh:
+                _ECOINVENT_PRODUCTS.update(json.load(fh).get('activities', {}))
+        except (OSError, ValueError):
+            return '', '', []
+    parts = [p.strip().lower() for p in str(activity).split(',') if p.strip()]
+    if not parts:
+        return '', '', []
+    ours, best, closest = set(parts[1:]), 0.0, []
+    for name, products in _ECOINVENT_PRODUCTS.items():
+        theirs = [p.strip().lower() for p in name.split(',') if p.strip()]
+        rest = set(theirs[1:])
+        if theirs[0] != parts[0] or any((s in ours) != (s in rest) for s in _PRODUCTION_SYSTEMS):
+            continue
+        score = len(ours & rest) / len(ours | rest) if ours | rest else 1.0
+        if score > best or not closest:
+            best, closest = score, []
+        if score == best:
+            closest.append(name)
+    found = {(p, u) for name in closest for p, u in _ECOINVENT_PRODUCTS[name].items()}
+    if len(found) != 1:
+        return '', '', closest
+    (product, unit), = found
+    return product, unit, closest
+
+
+def reference_product_from_properties(sheets: dict, dataset: str, project: str,
+                                      applied: dict) -> list:
+    """
+    Every activity has a reference product.  One without its exchange gets
+    it, searched in our files first: the reference product of the closest
+    ecoinvent activity (ecoinvent_reference_product); else the product its
+    properties are given for; else the Master Data product its activity name
+    produces ('wheat grain' of 'wheat grain production, ...') -- 1 unit, as
+    every amount is per unit of it, its comment the stated yield.  Where none
+    names it, or a reference product has no production volume, the review
+    asks for it.  apply = no in Corrections keeps the dataset without it.
+    """
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or not {'name', 'group'} <= set(exchanges.columns):
+        return []
+    properties = sheets.get('properties')
+    md_inter = input_outputs.master_data().get('intermediate', {})
+    meta = sheets.get('meta')
+    several = meta is not None and len(meta) > 1
+    findings, added = [], []
+    for act in input_outputs.activities(sheets):
+        where = dataset + (ACTIVITY_SEP + act.name if several else '')
+        own = exchanges[(exchanges['group'].astype(str).str.strip() == 'ReferenceProduct')
+                        & (exchanges['activityName'].astype(str).str.strip() == act.name
+                           if 'activityName' in exchanges.columns else True)]
+        for _, row in own.iterrows():
+            if _blank(row.get('PV_amount')):
+                findings.append(Finding(
+                    dataset, act.name, EXCHANGE_PREFIX + str(row['name']).strip(),
+                    'no production volume', 'the production volume (kg per year) and its source',
+                    PRODUCTION_VOLUME_KIND, False, 'BLOCKING',
+                    'The reference product has no production volume: the annual production of '
+                    'the geography, with its source.', '', project))
+        if not own.empty:
+            continue
+        given = []
+        if properties is not None and {'name', 'group', 'activityName'} <= set(properties.columns):
+            given = list(dict.fromkeys(
+                str(n).strip() for n in properties.loc[
+                    (properties['group'].astype(str).str.strip() == 'ReferenceProduct')
+                    & (properties['activityName'].astype(str).str.strip() == act.name), 'name']))
+        # Our files first: the product of the closest ecoinvent activity; then
+        # the product the data give properties for; then the activity's name.
+        product, md_unit, closest = ecoinvent_reference_product(act.name)
+        if product:
+            named, source = [product], (f'the reference product of the ecoinvent 3.12 activity '
+                                        f'"{closest[0]}"')
+        elif given:
+            named, source = given, 'the product its properties are given for'
+        else:
+            product = re.sub(r'\s+production$', '', act.name.split(',')[0].strip())
+            named = [product] if product in md_inter else []
+            source = 'the Master Data product its activity name produces'
+        column = EXCHANGE_PREFIX + (named[0] if len(named) == 1 else '(reference product)')
+        key = f'{project}||{where}|{column}|{REFERENCE_PRODUCT_KIND}'
+        if len(named) != 1 or _fix_rejected(key):
+            findings.append(Finding(dataset, act.name, column, 'no reference product',
+                                    'the reference product, its unit and production volume',
+                                    REFERENCE_PRODUCT_KIND, False, 'BLOCKING',
+                                    'The activity has no reference product, and the data do not '
+                                    'name one.', '', project))
+            continue
+        name = named[0]
+        unit = (md_inter.get(name) or {}).get('unitName') or md_unit or 'kg'
+        harvest = input_outputs.stated_yield(act)
+        comment = 'Reference flow' + (f': yield of {harvest:g} kg/ha, as stated in the general '
+                                      f'comment.' if harvest else '.')
+        if given and name not in given:
+            # The properties stay under the name the data gave them.
+            findings.append(Finding(dataset, act.name, column, f'properties given for '
+                                    f'{", ".join(given)}', f'properties of {name}',
+                                    REFERENCE_PRODUCT_KIND, False, 'ACCEPTABLE_FOR_NOW',
+                                    f'The reference product added is "{name}", {source}; the data '
+                                    f'give the product\'s properties for "{", ".join(given)}".',
+                                    '', project))
+        added.append({'activityName': act.name, 'geography': _text_value(act.meta.get('geography')),
+                      'group': 'ReferenceProduct', 'name': name, 'unitName': unit, 'amount': 1.0,
+                      'comment': comment})
+        applied[key] = (f'{name!r} added as the reference product, 1 {unit}', dataset)
+        findings.append(Finding(dataset, act.name, column, 'no reference product',
+                                f'{name}, 1 {unit}', REFERENCE_PRODUCT_KIND, True, 'WARNING',
+                                f'The activity had no reference product; "{name}" is {source}. Every '
+                                f'amount is per {unit} of it.',
+                                '', project, f'{name}, 1 {unit}'))
+        findings.append(Finding(dataset, act.name, column, 'no production volume',
+                                'the production volume (kg per year) and its source',
+                                PRODUCTION_VOLUME_KIND, False, 'BLOCKING',
+                                'The reference product has no production volume: the annual '
+                                'production of the geography, with its source.', '', project))
+    if added:
+        # The product first, as every dataset lists it.
+        sheets['exchanges'] = pd.concat([pd.DataFrame(added, columns=exchanges.columns), exchanges],
+                                        ignore_index=True)
+    return findings
+
+
 DRIP_COMMENT_KIND = 'irrigation technique named in its comment'
 
 
@@ -1087,6 +1234,171 @@ def drip_comment(sheets: dict, dataset: str, project: str, applied: dict) -> lis
                                 f'In this project {where} are {technique}-irrigated: the irrigation '
                                 f'comment says so, and the Water outputs are computed with its '
                                 f'efficiency ({share:g} to air).', '15 (Checks)', project, after))
+    return findings
+
+
+NOT_APPROVED_KIND = 'active substance not approved in the EU named in its comment'
+FERTILISER_TOTAL_KIND = 'fertiliser total per hectare in its comment'
+
+# The mineral fertilisers whose comment gives the total applied per hectare.
+_FERTILISER_TOTAL_NAMES = ('inorganic nitrogen fertiliser, as N',
+                           'inorganic phosphorus fertiliser, as P2O5',
+                           'inorganic potassium fertiliser, as K2O')
+_FERTILISER_TOTAL_RE = re.compile(r'\s*Total amount:\s*\d[\d.,]*\s*kg/ha\.?', re.I)
+# A sentence-like name for a geography no country name fits.
+_GEOGRAPHY_PROSE = {'GLO': 'the world', 'RoW': 'the rest of the world'}
+_GEOGRAPHY_LABELS: dict | None = None
+_NOT_APPROVED: dict | None = None
+
+
+def geography_label(code: str) -> str:
+    """A geography as a sentence names it: 'Italy' for IT (the Master Data's
+    name), the code itself when the Master Data has no name for it."""
+    global _GEOGRAPHY_LABELS
+    if _GEOGRAPHY_LABELS is None:
+        from config_new_datasets import GEOGRAPHY_NAME_LOOKUP_FILE
+        try:
+            with open(GEOGRAPHY_NAME_LOOKUP_FILE, encoding='utf-8') as fh:
+                names = json.load(fh)
+        except Exception:
+            names = {}
+        _GEOGRAPHY_LABELS = {}
+        for name, short in names.items():
+            _GEOGRAPHY_LABELS.setdefault(str(short), str(name))
+    code = str(code or '').strip()
+    return _GEOGRAPHY_PROSE.get(code) or _GEOGRAPHY_LABELS.get(code) or code
+
+
+def _not_approved_substances() -> dict:
+    """{flow name in lower case: substance} of NOT_APPROVED_SUBSTANCES_FILE."""
+    global _NOT_APPROVED
+    if _NOT_APPROVED is None:
+        from config_new_datasets import NOT_APPROVED_SUBSTANCES_FILE
+        try:
+            with open(NOT_APPROVED_SUBSTANCES_FILE, encoding='utf-8') as fh:
+                data = json.load(fh)
+        except Exception:
+            data = {}
+        _NOT_APPROVED = {k.lower(): v for k, v in data.items() if isinstance(v, dict)}
+    return _NOT_APPROVED
+
+
+def _set_comment(exchanges, idx, text: str) -> None:
+    if 'comment' not in exchanges.columns:
+        exchanges['comment'] = None
+    if exchanges['comment'].dtype != object:
+        exchanges['comment'] = exchanges['comment'].astype(object)
+    exchanges.at[idx, 'comment'] = text
+
+
+def _exchange_activities(sheets: dict) -> tuple:
+    """(exchanges, their names, their activities -- the first one's where blank)."""
+    exchanges = sheets['exchanges']
+    meta = sheets.get('meta')
+    first = (str(meta['activityName'].iloc[0]).strip()
+             if meta is not None and not meta.empty and 'activityName' in meta.columns else '')
+    activities = (exchanges['activityName'].map(lambda a: '' if _blank(a) else str(a).strip())
+                  if 'activityName' in exchanges.columns else pd.Series('', index=exchanges.index))
+    return exchanges['name'].astype(str).str.strip(), activities.replace('', first)
+
+
+def not_approved_comment(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    A pesticide whose active substance is no longer approved in the EU
+    (NOT_APPROVED_SUBSTANCES_FILE -- prochloraz): its input's comment says so,
+    and why it stays -- it is what was applied in the dataset's geography in
+    its time period.  apply = no in Corrections keeps the comment as it was.
+    """
+    exchanges = sheets.get('exchanges')
+    substances = _not_approved_substances()
+    if not substances or exchanges is None or exchanges.empty \
+            or not {'name', 'group'} <= set(exchanges.columns):
+        return []
+    names, activities = _exchange_activities(sheets)
+    inputs = exchanges.index[exchanges['group'].astype(str).str.strip() == 'FromTechnosphere']
+    findings = []
+    for idx in inputs:
+        substance = substances.get(names[idx].split(',')[0].strip().lower())
+        if not substance:
+            continue
+        activity = activities[idx]
+        row = _answer_row(sheets, activity)
+        place = geography_label(row.get('geography') if row is not None else '')
+        if not place:
+            continue
+        sentence = (f'{substance["name"]} is not approved as an active substance in the EU since '
+                    f'{substance["not_approved_since"]} ({substance["sources"]}); it is kept in this '
+                    f'inventory because it reflects agricultural practice in {place} during the '
+                    f'dataset’s time period.')
+        comment = exchanges.at[idx, 'comment'] if 'comment' in exchanges.columns else None
+        before = '' if _blank(comment) else str(comment).strip()
+        if sentence in before:
+            continue
+        # One written for another geography or date: rewritten, not repeated.
+        written = re.compile(re.escape(substance['name']) + r' is not approved as an active '
+                             r'substance in the EU\b.*?time period\.', re.I | re.S)
+        after = (written.sub(lambda _m: sentence, before, count=1) if written.search(before)
+                 else (f'{before.rstrip(". ")}. ' if before else '') + sentence)
+        key = f'{project}||{dataset}|{EXCHANGE_PREFIX}{names[idx]}|{NOT_APPROVED_KIND}'
+        if _fix_rejected(key):
+            continue
+        _set_comment(exchanges, idx, after)
+        applied[key] = (f'{names[idx]!r}: the comment says {substance["name"]} is not approved in '
+                        f'the EU since {substance["not_approved_since"]} and why it is kept', dataset)
+        findings.append(Finding(dataset, activity, EXCHANGE_PREFIX + names[idx], before or '(empty)',
+                                after, NOT_APPROVED_KIND, True, 'WARNING',
+                                f'{substance["name"]} is not approved as an active substance in the '
+                                f'EU since {substance["not_approved_since"]}; the comment of '
+                                f'"{names[idx]}" says so, and that it is kept because it reflects '
+                                f'agricultural practice in {place} in the time period of the '
+                                f'dataset.', comment_checks.ROW_COMMENT, project, after))
+    return findings
+
+
+def fertiliser_totals(sheets: dict, dataset: str, project: str, applied: dict) -> list:
+    """
+    The comment of each mineral N, P2O5 and K2O input ends with the total
+    applied per hectare, "Total amount: 120.00 kg/ha." -- its amount x the
+    yield / the reference amount, the yield the general comment states (or,
+    with none stated, the land occupation's).  Set again on every run, so it
+    follows an amount or a yield changed since.  apply = no in Corrections
+    keeps the comment as it was.
+    """
+    exchanges = sheets.get('exchanges')
+    if exchanges is None or exchanges.empty or not {'name', 'amount'} <= set(exchanges.columns):
+        return []
+    names, activities = _exchange_activities(sheets)
+    units = (exchanges['unitName'].astype(str).str.strip() if 'unitName' in exchanges.columns
+             else pd.Series('kg', index=exchanges.index))
+    findings = []
+    for idx in exchanges.index[names.isin(_FERTILISER_TOTAL_NAMES) & (units == 'kg')]:
+        activity = activities[idx]
+        crop_yield = activity_yield(sheets, activity)
+        amount = pd.to_numeric(exchanges.at[idx, 'amount'], errors='coerce')
+        reference = exchanges[(exchanges['group'].astype(str).str.strip() == 'ReferenceProduct')
+                              & (activities == activity)] if 'group' in exchanges.columns else []
+        product = next((a for a in pd.to_numeric(reference['amount'], errors='coerce')
+                        if a and not pd.isna(a)), 1.0) if len(reference) else 1.0
+        if not crop_yield or pd.isna(amount):
+            continue
+        total = f'Total amount: {float(amount) * crop_yield / product:.2f} kg/ha.'
+        comment = exchanges.at[idx, 'comment'] if 'comment' in exchanges.columns else None
+        before = '' if _blank(comment) else str(comment).strip()
+        if before.endswith(total):
+            continue
+        rest = _FERTILISER_TOTAL_RE.sub('', before).strip()
+        after = (f'{rest.rstrip(". ")}. ' if rest else '') + total
+        key = f'{project}||{dataset}|{EXCHANGE_PREFIX}{names[idx]}|{FERTILISER_TOTAL_KIND}'
+        if _fix_rejected(key):
+            continue
+        _set_comment(exchanges, idx, after)
+        applied[key] = (f'{names[idx]!r}: {total[:-1]} in the comment', dataset)
+        findings.append(Finding(dataset, activity, EXCHANGE_PREFIX + names[idx], before or '(empty)',
+                                after, FERTILISER_TOTAL_KIND, True, 'WARNING',
+                                f'The comment of "{names[idx]}" gives the total applied per '
+                                f'hectare: {float(amount):.6g} kg x {crop_yield:.2f} kg/ha'
+                                + (f' / {product:g} kg' if product != 1 else '') + '.',
+                                comment_checks.ROW_COMMENT, project, after))
     return findings
 
 
@@ -1284,7 +1596,9 @@ def evidence_name(row, exchanges=None, add_production: bool = True) -> tuple:
       - the v2 'at farm', the word 'region' and the geography come out;
       - "production" goes after the product (unless `add_production` is off);
       - the water regime follows the inventory: irrigated when it has an
-        irrigation exchange, else rainfed (or the dry wording the name had);
+        irrigation exchange, else rainfed (or the dry wording the name had)
+        -- a crop's alone: a livestock name carries none, and one it has is
+        taken out;
       - the production system is the one the text clearly states, put in or
         corrected; a text that does not clearly state one leaves it alone;
       - a woody perennial's training form, where the text names it.
@@ -1309,24 +1623,31 @@ def evidence_name(row, exchanges=None, add_production: bool = True) -> tuple:
             segments = spec.canonical_segments(best)
             reasons.append('"production" put after the product')
 
-    # Water regime: the inventory decides.
-    irrigated = has_irrigation_exchange(row, exchanges)
+    # Water regime: the inventory decides -- a crop's.  Rainfed or irrigated
+    # says nothing of a herd: a livestock name has none.
     index = _axis_index(segments, ('irrigated',) + _DRY_WORDS)
     word = segments[index] if index is not None else None
-    want = 'irrigated' if irrigated else (word if word and word.lower() in _DRY_WORDS
-                                          else 'rainfed')
-    evidence = ('the inventory has an irrigation exchange' if irrigated
-                else 'the inventory has no irrigation exchange')
-    if word is None:
-        segments = spec.insert_axis_value(segments, 'water_regime', want)
-        reasons.append(f'water regime "{want}" added: {evidence}')
-    elif (word.lower() == 'irrigated') != irrigated:
-        segments[index] = want
-        reasons.append(f'"{word}" changed to "{want}": {evidence}')
-    stated = spec.dominant_axis_value(prose, 'water_regime')
-    if stated and (stated == 'irrigated') != irrigated:
-        notes.append(f'the text says "{stated}", but {evidence} -- the name follows the '
-                     f'inventory; check the text or the inventory')
+    if is_livestock_row(row):
+        if word is not None:
+            del segments[index]
+            reasons.append(f'water regime "{word}" taken out: rainfed and irrigated are not '
+                           f'relevant for livestock')
+    else:
+        irrigated = has_irrigation_exchange(row, exchanges)
+        want = 'irrigated' if irrigated else (word if word and word.lower() in _DRY_WORDS
+                                              else 'rainfed')
+        evidence = ('the inventory has an irrigation exchange' if irrigated
+                    else 'the inventory has no irrigation exchange')
+        if word is None:
+            segments = spec.insert_axis_value(segments, 'water_regime', want)
+            reasons.append(f'water regime "{want}" added: {evidence}')
+        elif (word.lower() == 'irrigated') != irrigated:
+            segments[index] = want
+            reasons.append(f'"{word}" changed to "{want}": {evidence}')
+        stated = spec.dominant_axis_value(prose, 'water_regime')
+        if stated and (stated == 'irrigated') != irrigated:
+            notes.append(f'the text says "{stated}", but {evidence} -- the name follows the '
+                         f'inventory; check the text or the inventory')
 
     # Production system: the text decides, where it is clear.
     systems = spec.AXIS_VOCABULARIES['production_system']
@@ -1360,13 +1681,22 @@ def name_options(row, exchanges=None) -> list:
     if not segments:
         return []
 
+    # The production system and water regime a name must carry are a plant
+    # crop's convention: a herd's name needs neither, and rainfed or
+    # irrigated in it is taken out.
+    livestock = is_livestock_row(row)
+    if livestock:
+        index = _axis_index(segments, ('irrigated',) + _DRY_WORDS)
+        if index is not None:
+            notes.append(f'water regime "{segments[index]}" taken out: not relevant for livestock')
+            del segments[index]
     axis_text = ' '.join(segments[1:]).lower()
     prose = dataset_prose(row)
 
-    required = list(_REQUIRED_AXES)
     # The water regime is never a guess: the dataset says so itself, or its
     # inventory does.  A crop that buys no irrigation is rainfed.
-    certain = {'water_regime': water_regime_of(row, exchanges)}
+    required = [] if livestock else list(_REQUIRED_AXES)
+    certain = {} if livestock else {'water_regime': water_regime_of(row, exchanges)}
     training = stated_training_form(row)
     if training:
         required.append('training_system')
@@ -1974,7 +2304,9 @@ def extrapolations_text(row, exchanges) -> str:
     pesticide-emission sentence where the dataset uses pesticides."""
     stated = str(meta_facts.provided(row).get('extrapolations', '') or '').strip()
     parts = [stated.rstrip('.') + '.'] if stated else []
-    if exchange_contents(row, exchanges)['has_pesticides']:
+    import skill_checks
+    if exchange_contents(row, exchanges)['has_pesticides'] and \
+            not skill_checks.is_livestock({'meta': pd.DataFrame([row])}):
         parts.append(spec.PESTICIDE_EMISSION_SENTENCE)
     return ' '.join(parts)
 
@@ -2059,12 +2391,13 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
     original = str(row.get('activityName', '') or '')
     settled = settled if settled is not None else {}
     original_cells = row.to_dict()
-    # Whether plant protection products are used at all: the locked
-    # pesticide-emission sentence is only true of a dataset that uses them.
-    pesticides = uses_pesticides(row, exchanges)
     import skill_checks
     # A herd states the herd, not a yield (livestock related checks, rows 2-5).
     livestock = skill_checks.is_livestock({'meta': pd.DataFrame([row])})
+    # Whether the locked OLCA-Pest sentence is true of the dataset: it uses
+    # plant protection products, and is a crop -- OLCA-Pest has no class for a
+    # herd, and the pipeline does not apply it to one.
+    pesticides = uses_pesticides(row, exchanges) and not livestock
 
     def note(column, found, expected, kind, fixed=False,
              severity='WARNING', detail='', checklist_row='', proposal='',
@@ -2476,8 +2809,13 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
         if column == spec.EXTRAPOLATIONS_COLUMN and not pesticides:
             if spec.remove_pesticide_sentence(tidy_text(found))[1] == 'removed':
                 note(column, spec.PESTICIDE_EMISSION_SENTENCE, '(sentence removed)',
-                     'pesticide-emission sentence removed (no pesticides used)',
+                     'pesticide-emission sentence removed ('
+                     + ('livestock: OLCA-Pest not applied' if livestock else 'no pesticides used')
+                     + ')',
                      apply_fixes, 'WARNING',
+                     'OLCA-Pest has no class for animal production and is not applied to '
+                     'livestock datasets, so the statement that pesticide emissions were '
+                     'calculated with it is not true of this dataset.' if livestock else
                      'The exchanges contain no plant protection product and no '
                      'pesticide emission, so the statement that pesticide '
                      'emissions were calculated is not true of this dataset.',
@@ -2528,6 +2866,10 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                     canonical_text = standard
 
         if not templates:
+            continue
+        # The crops' extrapolations open with the OLCA-Pest sentence, which a
+        # herd does not have (OLCA-Pest is not applied to livestock).
+        if livestock and column == spec.EXTRAPOLATIONS_COLUMN:
             continue
 
         matched, _ = match_template(canonical_text, templates)
@@ -2879,6 +3221,8 @@ REUSABLE_KINDS = frozenset({
     # A comment's correction, "old -> new" in that cell (comment_checks), or
     # "keep": made again on every run, done once the old text is gone.
     *comment_checks.ANSWER_KINDS,
+    # What each part of a flow added up into one row is: taken by every merge.
+    'part of a merged flow not described',
 })
 
 
@@ -3031,8 +3375,8 @@ def answer_placeholders(row, exchanges=None) -> dict:
         'yield': yield_value or '',
         'production_system': next((s for s in segments[1:] if s in systems), '')
                              or spec.dominant_axis_value(dataset_prose(row), 'production_system'),
-        'water_regime': water or ('irrigated' if has_irrigation_exchange(row, exchanges)
-                                  else 'rainfed'),
+        'water_regime': '' if is_livestock_row(row) else (
+            water or ('irrigated' if has_irrigation_exchange(row, exchanges) else 'rainfed')),
     }
 
 
@@ -3518,9 +3862,13 @@ def answer_amounts(sheets: dict, flow: str, value, activity: str = '',
                 # A kept answer is applied again on every run: its comment is
                 # added once, not once a run -- and not again over a comment
                 # reworded since, when the amount is the one it already has.
+                # An amount recalculated by another method takes the comment
+                # of its calculation: the old one explains the old amount.
                 if ' '.join(comment.split()) not in ' '.join(before.split()) \
                         and not (again and before):
-                    exchanges.at[rows[0], 'comment'] = ' '.join(p for p in (before, comment) if p)
+                    exchanges.at[rows[0], 'comment'] = (
+                        comment if kind in input_outputs.RECALCULATED_KINDS
+                        else ' '.join(p for p in (before, comment) if p))
             done.append(f"{name}{where(compartment, sub)} = {amount:g} {unit}")
             continue
         row = {c: None for c in exchanges.columns}
@@ -3623,6 +3971,11 @@ def apply_fix(sheets: dict, finding_column: str, kind: str, value: str,
     route = decision_route(finding_column)
     if route:
         return _apply_decision(sheets, route[0], route[1], value, activity)
+
+    # What the parts of a flow added up into one row are.
+    import skill_checks
+    if kind == skill_checks.KIND_PART:
+        return skill_checks.apply_part_labels(sheets, finding_column, value)
 
     # A comment's correction: "old -> new" in exactly that cell.
     if str(finding_column).startswith(comment_checks.CELL_PREFIX):
@@ -5401,7 +5754,7 @@ def drop_zero_exchanges(sheets: dict, dataset: str, activity: str,
         return []
     names = _zero_amount_names(exchanges, zero)
     return [Finding(dataset, activity, ZERO_AMOUNT_COLUMN, '; '.join(names),
-                    '(dropped, if you confirm)', ZERO_AMOUNT_KIND, False,
+                    '(dropped once confirmed)', ZERO_AMOUNT_KIND, False,
                     'ACCEPTABLE_FOR_NOW',
                     f'{len(names)} exchange(s) with an amount of 0 and no formula '
                     f'carry nothing into the inventory. Confirm to delete them '
@@ -5729,6 +6082,8 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     findings.extend(apply_wording_to_comments(sheets, dataset, first_name, project, applied))
     findings.extend(clear_production_volume_off_products(sheets, dataset, first_name, project, applied))
     findings.extend(normalise_product_names(sheets, dataset, first_name, project, applied))
+    # Every activity has a reference product: added where the data name it.
+    findings.extend(reference_product_from_properties(sheets, dataset, project, applied))
     findings.extend(fix_elementary_groups(sheets, dataset, first_name, project, applied))
     # Before the meta rows: the geographyComment is written from it.
     findings.extend(fix_geographies(sheets, dataset, project, applied))
@@ -5790,6 +6145,18 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
     findings.extend(computed_outputs(sheets, dataset, project, applied))
 
     import skill_checks
+    # One row per flow and place: rows the data give separately added up,
+    # their breakdown in the comment -- before the checks read the amounts.
+    findings.extend(skill_checks.merge_duplicate_flows(
+        sheets, dataset, project, applied, _fix_rejected, Finding, EXCHANGE_PREFIX, settled))
+    # What a comment states that the review always asks for: a substance no
+    # longer approved in the EU, the fertilisers' total per hectare -- the
+    # amounts final, before the checks compare comments with them.
+    findings.extend(not_approved_comment(sheets, dataset, project, applied))
+    findings.extend(fertiliser_totals(sheets, dataset, project, applied))
+    # Your edits made true again before the checks read them: a check of a
+    # value this run's fixes changed back would ask about a value never written.
+    undone = your_edits.protect(sheets, mine) if mine else []
     findings.extend(skill_checks.run(
         sheets, dataset, first_activity, project, applied, Finding, EXCHANGE_PREFIX,
         placement_column, _fix_rejected,
@@ -5832,7 +6199,7 @@ def process_dataset(path: str, apply_fixes: bool, answers: dict | None = None,
             print(f'  ! the review\'s decisions could not be read: {exc.__class__.__name__}: {exc}')
 
     # Your edits made true again wherever this run changed them back.
-    undone = your_edits.protect(sheets, mine) if mine else []
+    undone += your_edits.protect(sheets, mine) if mine else []
     if undone:
         print(f'  {dataset}: your edits kept over {len(undone)} change(s) of this run: '
               + '; '.join(undone[:3]) + ('; ...' if len(undone) > 3 else ''))
@@ -6319,6 +6686,22 @@ def main() -> int:
         by_project: dict = collections.defaultdict(list)
         for batch_project, filename in batch:
             by_project[batch_project].append(filename)
+        # A re-check (--your-edits) works on the workbooks in output/ as you
+        # left them: one that is not there under its input's name is not
+        # brought in afresh from the input -- that would re-check a copy
+        # without your corrections -- the run stops and names it.
+        if args.your_edits and not args.fresh:
+            absent = [(p, f) for p, f in batch if not os.path.isfile(os.path.join(
+                BASE_DIR, 'output', p, _pl.Path(f).stem + '.xlsx'))]
+            if absent:
+                for p, f in absent:
+                    there = sorted(n for n in os.listdir(project_dir_of(p))
+                                   if n.lower().endswith('.xlsx')) \
+                        if os.path.isdir(project_dir_of(p)) else []
+                    print(f"  ERROR: re-check: output/{p}/{_pl.Path(f).stem}.xlsx is missing -- "
+                          f"the output workbook must have its input's name ({f}). In output/{p}/: "
+                          + (', '.join(there) or 'none'))
+                return 1
         for batch_project, filenames in by_project.items():
             ingest_missing(batch_project, filenames, overwrite=args.fresh)
         for batch_project, filename in batch:

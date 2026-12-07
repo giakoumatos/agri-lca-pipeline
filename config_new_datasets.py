@@ -133,6 +133,8 @@ FO_GEO_MAPPING_FILE          = os.path.join(MODELS_DATA_DIR, 'fo_geography_map.c
 # The emission models each project uses (water, nitrogen, phosphorus): not
 # verified models, so set per project -- none for a project not listed.
 EMISSION_MODELS_FILE         = os.path.join(MODELS_DATA_DIR, 'emission_models.json')
+# Active substances no longer approved in the EU: their input's comment says so.
+NOT_APPROVED_SUBSTANCES_FILE = os.path.join(MODELS_DATA_DIR, 'active_substances_not_approved.json')
 
 # ── Diesel model: the three cases ────────────────────────────────────────────
 # Per field operation (FO), in this order:
@@ -368,6 +370,11 @@ PROPERTIES_EXPORT_FILE  = r'C:\python\Fuel Project\excel\properties (3.12, undef
 PROPERTY_DEFAULTS_FILE  = os.path.join(MASTER_DATA_DIR, 'property_defaults_lookup.json')
 UNIT_ID_LOOKUP_FILE     = os.path.join(MASTER_DATA_DIR, 'unit_id_lookup.json')
 PERSON_ID_LOOKUP_FILE   = os.path.join(MASTER_DATA_DIR, 'person_id_lookup.json')
+# The reference product of every ecoinvent activity, reduced from the
+# database overview by calculators/agri_diesel/build_reference_products.py:
+# where a dataset has none, the product of the closest ecoinvent activity.
+DATABASE_OVERVIEW_FILE  = r'C:\python\Fuel Project\excel\Database-Overview-for-ecoinvent-v3.12.xlsx'
+REFERENCE_PRODUCTS_FILE = os.path.join(MASTER_DATA_DIR, 'ecoinvent_reference_products.json')
 
 # ── Crop class overrides for new datasets ────────────────────────────────────
 # Add entries here for any new-dataset crop whose activityName is not yet present
@@ -470,6 +477,15 @@ NUTRIENT_REFERENCE_PRODUCTS = {
     'P2O5': 'inorganic phosphorus fertiliser, as P2O5',
     'K2O':  'inorganic potassium fertiliser, as K2O',
 }
+
+
+def declared_nutrient(comment) -> str | None:
+    """The nutrient a fertiliser row's comment says its amount is ('The
+    amounts reflect inorganic fertilizer as N, from diammonium phosphate'):
+    'N', 'P2O5' or 'K2O'; None when it says none, or more than one."""
+    import re
+    found = set(re.findall(r'\bas (N|P2O5|K2O)\b', str(comment or '')))
+    return found.pop() if len(found) == 1 else None
 
 # ── Pipeline Python interpreter ──────────────────────────────────────────────
 # The venv that has pandas / openpyxl / all model dependencies installed.

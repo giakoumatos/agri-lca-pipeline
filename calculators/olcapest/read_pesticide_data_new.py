@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import datetime
+import math
 import pandas as pd
 
 # See agri_diesel_calculator_new.py: never let a print() of arbitrary source
@@ -67,6 +68,39 @@ COMPARTMENT_MAP = {
     FORESTRY_SUBC: 'soil',
     SURFACE_WATER_SUBC: 'water',
 }
+
+# Each emission row's comment gives the OLCA-Pest emission factor of its own
+# compartment: the share of the substance's total that the row carries.
+COMPARTMENT_LABEL = {
+    NON_URBAN_AIR_SUBC: 'air',
+    AGRICULTURAL_SUBC: 'agricultural soil',
+    FORESTRY_SUBC: 'forestry soil',
+    SURFACE_WATER_SUBC: 'surface water',
+}
+
+
+def _percent(fraction) -> str:
+    """A share as a percentage to three significant figures, never in
+    exponent form: 89.7, 10, 0.318, 0.0177."""
+    value = 100 * float(fraction)
+    if value <= 0:
+        return '0'
+    digits = max(0, 2 - math.floor(math.log10(value)))
+    return f'{value:.{digits}f}'.rstrip('0').rstrip('.') if digits else f'{value:.0f}'
+
+
+def olcapest_comment(subcompartment: str, fraction, fallback: bool = False) -> str:
+    """The comment of one redistributed emission row.  `fallback`: OLCA-Pest
+    has no crop class for the activity, and the whole amount went to
+    agricultural soil."""
+    opening = (f'Automatic update {datetime.date.today().year}: recalculated according to the '
+               f'OLCA-Pest model (Nemecek et al. 2022). ')
+    if fallback:
+        return opening + ('OLCA-Pest has no crop class for this activity, so the total pesticide '
+                          'amount is assigned to agricultural soil (100%).')
+    return opening + ('Total pesticide amount split across air/soil/water compartments using '
+                      f'OLCApest emission factor to {COMPARTMENT_LABEL.get(subcompartment, subcompartment)}: '
+                      f'{_percent(fraction)}% of the total pesticide amount.')
 
 # A SimaPro export names a bought pesticide "Atrazine {RoW}| atrazine
 # production | Cut-off, S"; the tool knows the substance, "Atrazine".  The
@@ -236,7 +270,7 @@ _VARIANCE_OVERRIDE = {
 UNCERTAINTY_TYPE = 'lognormal'
 DQS_RELIABILITY  = 3
 DQS_COMPLETENESS = 3
-DQS_TEMPORAL     = 1
+DQS_TEMPORAL     = 2
 DQS_GEOGRAPHICAL = 2
 DQS_TECHNOLOGY   = 3
 
@@ -354,6 +388,17 @@ def check_pesticide_mass_balance(df_non_env, df_results, lookup_pest_class,
     return False
 
 
+def livestock_activities(meta) -> set:
+    """The activities of a meta sheet that are animal production
+    (skill_checks.is_livestock: ISIC 014x, or an animal in the name)."""
+    if meta is None or meta.empty or 'activityName' not in meta.columns:
+        return set()
+    sys.path.insert(0, os.path.join(_ROOT, 'meta_model'))
+    import skill_checks
+    return {str(row['activityName']).strip() for _, row in meta.iterrows()
+            if skill_checks.is_livestock({'meta': pd.DataFrame([dict(row)])})}
+
+
 def main(tool_data=None, _input_path=None, _output_path=None):
     _input_path  = _input_path  or EXAMPLE_FILEPATH
     _output_path = _output_path or OUTPUT_FILEPATH
@@ -417,6 +462,19 @@ def main(tool_data=None, _input_path=None, _output_path=None):
                     df_all_exchanges = df_all_exchanges.rename(columns={_col: 'amount'})
                     print(f"  Note: 'amount' header was blank in Excel; renamed from '{_col}'.")
                     break
+
+    # ── Livestock: not modelled with OLCA-Pest ────────────────────────────────
+    # OLCA-Pest's classes are crops; a herd has none, and the tool's fallback
+    # (all to agricultural soil) is not the model.  A livestock activity's
+    # exchanges pass through untouched: its pesticide and veterinary emissions
+    # are the dataset's own, or the meta model's ecoinvent default.
+    livestock = livestock_activities(all_input_sheets.get('meta'))
+    df_livestock = pd.DataFrame()
+    if livestock and 'activityName' in df_all_exchanges.columns:
+        is_herd = df_all_exchanges['activityName'].astype(str).str.strip().isin(livestock)
+        df_livestock = df_all_exchanges[is_herd].copy()
+        df_all_exchanges = df_all_exchanges[~is_herd].reset_index(drop=True)
+        print(f"  Livestock, not modelled with OLCA-Pest: {', '.join(sorted(livestock))}")
 
     # OLCApest operates on existing ToEnvironment (elementary) emissions — NOT inputs.
     # We take existing pesticide emissions, sum duplicates, then redistribute via OLCApest.
@@ -865,6 +923,8 @@ def main(tool_data=None, _input_path=None, _output_path=None):
                     'Compartment':   'soil',
                     'Subcompartment': AGRICULTURAL_SUBC,
                     'Amount':        total_amount,
+                    'Fraction':      1.0,
+                    'Fallback':      True,
                 })
                 continue
 
@@ -888,6 +948,8 @@ def main(tool_data=None, _input_path=None, _output_path=None):
                     'Compartment':   COMPARTMENT_MAP[subc],
                     'Subcompartment': subc,
                     'Amount':        total_amount * fraction,
+                    'Fraction':      fraction,
+                    'Fallback':      False,
                 })
 
     # ── Build redistributed emission rows ─────────────────────────────────────
@@ -912,11 +974,12 @@ def main(tool_data=None, _input_path=None, _output_path=None):
         df_clean['temporalCorrelation']     = DQS_TEMPORAL
         df_clean['geographicalCorrelation'] = DQS_GEOGRAPHICAL
         df_clean['furtherTechnologyCorrelation'] = DQS_TECHNOLOGY
-        df_clean['comment'] = (
-            f'Automatic update {datetime.date.today().year}: recalculated according to the OLCA-Pest model '
-            '(Nemecek et al. 2022). Total pesticide amount split across air/soil/water compartments '
-            'using OLCApest correction factors.'
-        )
+        df_clean['comment'] = [
+            olcapest_comment(subc, fraction, fallback)
+            for subc, fraction, fallback in zip(df_results['Subcompartment'].values,
+                                                df_results['Fraction'].values,
+                                                df_results['Fallback'].values)
+        ]
         n_subst = len(summed)
         n_rows  = len(df_results)
         print(f"\nOK Redistributed {len(df_pest_rows)} pesticide emission rows "
@@ -941,7 +1004,8 @@ def main(tool_data=None, _input_path=None, _output_path=None):
     # Layout: non-env rows + non-pesticide env rows + redistributed pesticide emissions
     # (original pesticide emission rows are REPLACED by the redistributed ones)
     all_cols = list(df_non_env.columns)
-    for col in list(df_nonpest_env.columns) + list(df_clean.columns):
+    for col in (list(df_nonpest_env.columns) + list(df_clean.columns)
+                + list(df_livestock.columns)):
         if col not in all_cols:
             all_cols.append(col)
 
@@ -950,6 +1014,7 @@ def main(tool_data=None, _input_path=None, _output_path=None):
             df_non_env.reindex(columns=all_cols),
             df_nonpest_env.reindex(columns=all_cols),
             df_clean.reindex(columns=all_cols).dropna(how='all'),
+            df_livestock.reindex(columns=all_cols),
         ],
         ignore_index=True,
     )

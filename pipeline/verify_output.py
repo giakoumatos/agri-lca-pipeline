@@ -130,14 +130,40 @@ def workbooks(project: str) -> list:
     return [p for p in sorted(glob.glob(pattern)) if _is_dataset_workbook(p)]
 
 
-def source_of(project: str, book: str):
-    """The input dataset a workbook was built from, or None."""
+def source_of(project: str, book: str, meta=None):
+    """The input dataset a workbook was built from, or None.  A workbook
+    renamed in output/ is found by its activities, as the re-check finds it
+    (recheck.output_workbooks): `meta` is its meta sheet, already read."""
     stem = os.path.splitext(os.path.basename(book))[0]
     for candidate in sorted(glob.glob(os.path.join(
             _BASE_DIR, 'input datasets', project, stem + '.*'))):
         if os.path.isfile(candidate):
             return candidate
-    return None
+    wanted = _activity_keys(meta)
+    if not wanted:
+        return None
+    matches = []
+    for candidate in sorted(glob.glob(os.path.join(_BASE_DIR, 'input datasets', project, '*.xlsx'))):
+        try:
+            held = _activity_keys(pd.read_excel(candidate, sheet_name='meta'))
+        except Exception:
+            continue
+        if any(_same_activity(a, b) for a in wanted for b in held):
+            matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _activity_keys(meta) -> set:
+    if meta is None or 'activityName' not in getattr(meta, 'columns', ()):
+        return set()
+    return {tuple(p.strip().lower() for p in str(a).split(',') if p.strip())
+            for a in meta['activityName'].dropna()}
+
+
+def _same_activity(a: tuple, b: tuple) -> bool:
+    """The same activity, the pipeline's renaming allowed for: one name's
+    parts all in the other's, the product first in both (as recheck's)."""
+    return bool(a and b) and a[0] == b[0] and (set(a) <= set(b) or set(b) <= set(a))
 
 
 def _mtime(path) -> float:
@@ -194,8 +220,19 @@ def check_fresh(project: str, book: str) -> list:
     book_time = _mtime(book)
 
     spold_dir = os.path.join(_BASE_DIR, 'output', project, 'spold_output')
-    spold = (glob.glob(os.path.join(spold_dir, stem + '.spold'))
-             + glob.glob(os.path.join(spold_dir, stem + '_*.spold')))
+    if os.path.join(_ROOT, 'spold') not in sys.path:
+        sys.path.insert(0, os.path.join(_ROOT, 'spold'))
+    import spold_template
+    # Not every file starting with the stem: a national dataset's stem begins
+    # its regions' names, and their .spold would hide its own missing one.
+    spold = spold_template.files_of_workbook(spold_dir, stem)
+    if not spold and os.path.isdir(spold_dir):
+        # Renamed by hand: the converter writes it under that name.
+        meta = pd.read_excel(book, sheet_name='meta').dropna(subset=['activityName'])
+        if len(meta) == 1:
+            renamed = spold_template.renamed_by_hand(
+                spold_dir, meta['activityName'].iloc[0], meta['geography'].iloc[0])
+            spold = [renamed] if renamed else []
     if not spold:
         problems.append('no .spold has been written for this dataset')
     elif max(_mtime(p) for p in spold) < book_time - 1:
@@ -501,7 +538,7 @@ def verify(project: str, details: bool, fix: bool) -> tuple:
             continue
         metas[book] = sheets.get('meta')
 
-        source = source_of(project, book)
+        source = source_of(project, book, sheets.get('meta'))
         source_sheets = None
         if source and source.lower().endswith(('.xlsx', '.xls')):
             try:

@@ -57,7 +57,8 @@ amounts are offered as the proposed fix ("Water (air / ...) = 0.036 m3"), so
     fuel bought unburned     carry x 44/12 -- urea 0.20, limestone 0.12,
                              dolomite 0.13 kg C/kg (IPCC 2006, as ecoinvent's
                              crops: 0.733 kg CO2 per kg urea), any other the
-                             Master Data carbon content               11 (Checks)
+                             Master Data carbon content; less is missing
+                             CO2, more is carbon from nowhere          11 (Checks)
   pesticide                  its emission -- OLCA-Pest's (step 1), or else
                              ecoinvent's default: all of it to agricultural soil
                                                                       11 (Checks)
@@ -72,7 +73,14 @@ amounts are offered as the proposed fix ("Water (air / ...) = 0.036 m3"), so
                              (written by meta_model_new.transformation_from_yield)
                                                                      22 (Checks)
   Carbon dioxide, in air     the carbon of the products and of the biogenic
-                             emissions                                11 (Checks)
+                             emissions (organic carbon to soil among them),
+                             less the carbon of the seed or seedlings
+                                                                      11 (Checks)
+  Energy, gross calorific    the heating value, net of the products, less
+    value, in biomass        that of the seed or seedlings -- the ecoinvent
+                             growth balance (LCIA, "Carbon, water, and
+                             energy balances in biomass growth processes")
+                                                                      11 (Checks)
   livestock (feed, animals)  by the WFLDB guidelines (Nemecek et al. 2019,
                              v3.5): Methane, non-fossil, Ammonia, Dinitrogen
                              monoxide and Nitrogen oxides to air, Nitrate to
@@ -135,6 +143,7 @@ KIND_NITROGEN = 'nitrogen applied without its emissions'
 KIND_PHOSPHORUS = 'phosphorus applied without its emission to water'
 KIND_NUTRIENT_MODEL = "nutrient emissions off the project's emission model"
 KIND_METALS = 'fertiliser without heavy-metal emissions'
+KIND_METALS_HERD = 'heavy metals of feed, excreta and fertiliser not given'
 KIND_FOSSIL_CO2 = 'carbon of urea, lime or fuel not emitted as CO2'
 KIND_PESTICIDE = 'pesticide without its emission'
 KIND_PACKAGING = 'fertiliser or pesticide without packaging'
@@ -143,22 +152,44 @@ KIND_LAND_PAIR = 'land transformation without its counterpart'
 KIND_OCCUPATION = 'land occupation without transformation'
 KIND_LAND_TYPE = 'land transformed to another use than it occupies'
 KIND_CO2_UPTAKE = 'CO2 uptake differs from the carbon in the products'
+KIND_ENERGY_UPTAKE = 'energy uptake differs from the energy in the products'
 KIND_LIVESTOCK = 'livestock without enteric and manure emissions'
 KIND_ENTERIC = 'livestock without its enteric methane emission'
-KIND_LIVESTOCK_CALC = 'livestock emission off the WFLDB calculation'
+KIND_LIVESTOCK_CALC = 'livestock emission off its calculation'
 KIND_LIVESTOCK_WATER = 'livestock water without its release'
+KIND_MACHINERY = 'machinery given instead of its field operation'
+
+# The machines that stand for one field operation, and that operation:
+# ecoinvent models the work per hectare, the machine, the tractor and the
+# diesel included, so a dataset giving the farm's machine in kg instead is
+# asked what the flow represents.  General machinery (tractors, trailers,
+# "agricultural machinery, unspecified") serves every operation: not here.
+MACHINERY_OPERATIONS = {
+    'harvester': 'combine harvesting',
+    'agricultural machinery, tillage': 'tillage (ploughing, harrowing or cultivating)',
+    'liquid manure tank trailer': 'liquid manure spreading, by vacuum tanker',
+}
+# A field operation whose passes were calculated from the machinery the data
+# give (the review's machinery-to-operation method): its comment says so.
+_FROM_MACHINERY_RE = re.compile(r'([\d.]+) (\w+) passes per ha\b.*?calculated from the (.+?) given '
+                                r'in the data', re.I | re.S)
 
 # Answered with exchange amounts, one "Name (compartment / subcompartment) =
 # amount unit" per line -- the correct values the finding reports, offered as
 # its proposed fix (meta_model_new.answer_amounts).
 AMOUNT_KINDS = (KIND_IRRIGATION, KIND_IRRIGATION_BALANCE, KIND_IRRIGATION_TECHNIQUE, KIND_NITROGEN, KIND_PHOSPHORUS,
                 KIND_NUTRIENT_MODEL, KIND_FOSSIL_CO2, KIND_PESTICIDE, KIND_LAND_BALANCE, KIND_LAND_PAIR,
-                KIND_CO2_UPTAKE, KIND_LIVESTOCK, KIND_ENTERIC, KIND_LIVESTOCK_CALC, KIND_LIVESTOCK_WATER)
+                KIND_CO2_UPTAKE, KIND_ENERGY_UPTAKE, KIND_LIVESTOCK, KIND_ENTERIC, KIND_LIVESTOCK_CALC,
+                KIND_LIVESTOCK_WATER)
+# Amounts set by another method than the one the dataset used: an answer
+# replaces the row's comment with its calculation instead of adding to it.
+RECALCULATED_KINDS = (KIND_LIVESTOCK_CALC,)
 # The correct values are each dataset's own, so each dataset answers for itself.
 DATASET_SPECIFIC_KINDS = AMOUNT_KINDS + (KIND_WATER,)
 # Every kind whose typed answer is read as rows -- never as a new name for the
 # input the finding is filed under.  (A land use, KIND_LAND_TYPE, is a name.)
-ANSWER_KINDS = AMOUNT_KINDS + (KIND_WATER, KIND_METALS, KIND_PACKAGING, KIND_OCCUPATION)
+ANSWER_KINDS = AMOUNT_KINDS + (KIND_WATER, KIND_METALS, KIND_METALS_HERD, KIND_PACKAGING,
+                              KIND_OCCUPATION, KIND_MACHINERY)
 
 PLACEHOLDER = '«amount»'
 
@@ -207,6 +238,9 @@ WATER_AIR = ('air', 'non-urban air or from high stacks')
 WATER_SURFACE = ('water', 'surface water')
 WATER_GROUND = ('water', 'ground-')
 _IRRIGATION_RE = re.compile(r'^irrigation\b', re.I)
+# Water taken from nature that its comment states is for irrigation (the
+# livestock tool opens the comment with its use: "Use: irrigation of ...").
+_IRRIGATION_USE_RE = re.compile(r'^\s*use:\s*irrigation\b', re.I)
 _BOUGHT_WATER_RE = re.compile(r'^(?:tap water|water, (?:deionised|decarbonised|completely softened'
                               r'|ultrapure|unspecified)|water$)', re.I)
 _SPRAY_WATER_RE = re.compile(r'applica\w* of (?:the )?(?:chemical|fertili|pesticid|plant protection|'
@@ -255,9 +289,13 @@ _CARBON_FALLBACK = (('as n, from urea', 12.0 / 28.0), ('urea', 0.20), ('dolomite
                     ('limestone', 0.12), ('calcium carbonate', 0.12), ('chalk', 0.12))
 FOSSIL_CO2 = ('Carbon dioxide, fossil', 'air', 'non-urban air or from high stacks')
 _CARBON_TOLERANCE = 0.05
-# Biogenic carbon leaving as an emission, kg C per kg of the flow.
+# Biogenic carbon leaving as an emission, kg C per kg of the flow -- 'Organic
+# carbon' to soil is the carbon of residues worked into the soil.
 _BIOGENIC_C = {'Carbon dioxide, non-fossil': 12.0 / 44.0, 'Methane, non-fossil': 12.0 / 16.0,
-               'Carbon monoxide, non-fossil': 12.0 / 28.0}
+               'Carbon monoxide, non-fossil': 12.0 / 28.0, 'Organic carbon': 1.0}
+# The seed or seedlings a crop is grown from: what they bring is not grown.
+_SEED_RE = re.compile(r'\bfor (?:sowing|planting)\b|\bseed(?:s|lings?)?\b', re.I)
+ENERGY_UPTAKE = 'Energy, gross calorific value, in biomass'
 
 # ── Pesticides, packaging ───────────────────────────────────────────────────
 _PLANT_PROTECTION_RE = re.compile(
@@ -352,10 +390,13 @@ _NO_LEACHING_RE = re.compile(r'\bno\s+(?:nitrogen\s+|nitrate\s+|N\s+)?leaching\b
 # amount is not checked against WFLDB (the newer guideline wins).
 _NEWER_METHOD_RE = re.compile(r'IPCC[\s,(]*2019|2019 refinement|\bSALCA\b|\bAgrammon\b|\btier\s*3\b', re.I)
 _NEWER_SOURCE_RE = re.compile(r'(?:\bet al\.?|\b[A-Z][A-Za-z&-]+)\s*[,(]?\s*20(?:2\d|[3-9]\d)\b(?![.,]\d)')
-# The nitrogen volatilised from manure: 60 % as NH3, 40 % as NOx (sections
-# 3.9.3.2 and 3.9.4, after EEA 2016); NOx from fertiliser N, 0.012 kg NOx-N
+# The nitrogen volatilised from excreta and applied manure: 0.197 kg NH3-N and
+# 0.015 kg NOx-N per kg N, together FracGASM 0.21 (IPCC 2019, Vol. 4, Ch. 11,
+# Annex 11A.8, Table 8A.1, p. 11.39); NOx from fertiliser N, 0.012 kg NOx-N
 # per kg N; NOx reported as NO2.
-NOX_N_PER_NH3_N = 0.40 / 0.60
+NH3_N_PER_N, NOX_N_PER_N = 0.197, 0.015
+NOX_N_PER_NH3_N = NOX_N_PER_N / NH3_N_PER_N
+IPCC_8A1 = 'IPCC 2019, Vol. 4, Ch. 11, Annex 11A.8, Table 8A.1, p. 11.39'
 NOX_N_PER_FERTILISER_N = 0.012
 NO2_PER_N = 46.0 / 14.0
 # Fertiliser N below this share of the NH3-N: the ammonia is the manure's.
@@ -594,10 +635,12 @@ def water(act, report, prefix, settings=None, livestock=False):
     settings = settings or {}
     model = settings.get('irrigation') or {}
     balanced = model.get('not_consumed_to_surface') is not None
-    irrigation = act.inputs(lambda r: bool(_IRRIGATION_RE.search(r['low'])))
+    irrigation = act.inputs(lambda r: bool(_IRRIGATION_RE.search(r['low']))) + act.inputs(
+        lambda r: r['low'].startswith('water,') and bool(_IRRIGATION_USE_RE.search(r['comment'])),
+        'FromEnvironment')
     taken = [r for r in act.inputs(lambda r: r['low'].startswith('water,'), 'FromEnvironment')
              + act.inputs(lambda r: bool(_BOUGHT_WATER_RE.search(r['low'])))
-             if not _ABSORBED_RE.search(r['comment'])]
+             if not _ABSORBED_RE.search(r['comment']) and r not in irrigation]
     irrigated = sum(_m3(r) or 0.0 for r in irrigation)
     other = sum(_m3(r) or 0.0 for r in taken)
     outputs = act.emissions('Water')
@@ -658,6 +701,10 @@ def water(act, report, prefix, settings=None, livestock=False):
                 present = ', '.join(f"{r['compartment']}/{r['subcompartment']} {_fmt(r['amount'])}"
                                     for r in outputs)
                 proposal, expected = '', f'Water outputs adding up to {_fmt(irrigated)} m3'
+                if other > 0:
+                    expected = (f'Water outputs to air, surface water and ground water for the '
+                                f'{_fmt(irrigated)} m3 of irrigation, besides those of the other '
+                                f'{_fmt(other)} m3 of water taken in')
                 if len(missing) == 1 and irrigated - out > 0:
                     # The balance settles the one that is missing.
                     place = {'air': WATER_AIR, 'surface water': WATER_SURFACE,
@@ -667,13 +714,16 @@ def water(act, report, prefix, settings=None, livestock=False):
                                     f'{product} less the other Water outputs ({_fmt(out)} m3).')
                     expected = proposal.partition(' -- ')[0]
                 report(column, f'Water outputs {_fmt(out)} m3 ({present})', expected,
-                       KIND_IRRIGATION_BALANCE, 'BLOCKING',
+                       KIND_IRRIGATION_BALANCE, 'INFO',
                        f'The irrigation is {_fmt(irrigated)} m3 per {product}, the Water outputs '
                        f'add up to {_fmt(out)} m3'
                        + (f' and none goes to {" or ".join(missing)}' if missing else '')
-                       + '. The irrigation leaves the field entirely, so they should add up to '
-                         'it. ' + ('The missing output is what the balance leaves.' if proposal
-                                   else 'Which output is off is not derivable.'),
+                       + '. The irrigation leaves the field entirely: the crop consumes a share '
+                         '(to air) and the rest drains to surface and ground water'
+                       + (f', in addition to the outputs of the other {_fmt(other)} m3 of water '
+                          f'taken in. ' if other > 0 else ', so the outputs should add up to it. ')
+                       + ('The missing output is what the balance leaves.' if proposal
+                          else 'Which output is off is not derivable.'),
                        ROW_WATER, proposal=proposal, activity=act.name)
                 return
             # They add up: the share to air is the technique's -- what the crop
@@ -681,6 +731,10 @@ def water(act, report, prefix, settings=None, livestock=False):
             # Outputs that state the efficiency they were computed with, and
             # follow it, are the provider's own balance (a mix of techniques).
             share, how = _irrigation_technique(act, irrigation, model) if balanced else (None, '')
+            if livestock and other > 0:
+                # The animals' evaporated water goes to air too: the air
+                # output is not the crop's share alone.
+                share = None
             to_air = sum(_m3(r) or 0.0 for r in slots['air'])
             own = [e for e in map(stated_efficiency, (r['comment'] for r in outputs)) if e is not None]
             if own and all(abs(to_air / irrigated - e) <= _TECHNIQUE_TOLERANCE for e in own):
@@ -745,7 +799,7 @@ def water(act, report, prefix, settings=None, livestock=False):
                f'Water outputs of {_fmt(deficit)} m3 more'
                + (f' than the irrigation\'s {_fmt(irrigated)} m3' if irrigated else '')
                + (f' ({_fmt(out + deficit)} m3 in all)' if out else ''),
-               KIND_WATER, 'WARNING',
+               KIND_WATER, 'INFO',
                f'The activity takes in {names}'
                + (', cleaning water by its comment -- not drunk by the animals,' if livestock else '')
                + (' besides the irrigation' if irrigated else '')
@@ -1131,10 +1185,28 @@ def nutrients(act, report, prefix, md_elem, md_props, model=None, settings=None,
                ROW_NITROGEN, proposal='\n'.join(_model_line(m, False) for m, _now in off),
                activity=act.name)
 
-    # Heavy metals: phosphorus fertilisers and organic fertilisers carry them.
+    # Heavy metals: phosphorus fertilisers and organic fertilisers carry them,
+    # and a herd's excreta those of its feed.  A herd on its own grazing land
+    # gets one finding for all of them, not one per source.
     carriers = [r for r in phosphorus if not re.search(r', as (?:n|k2o)\b', r['low'])]
-    if carriers and not act.emissions(compartment='soil', test=lambda r: any(
-            r['name'].startswith(m) for m in HEAVY_METALS)):
+    no_metals = not act.emissions(compartment='soil', test=lambda r: any(
+        r['name'].startswith(m) for m in HEAVY_METALS))
+    grazing_land = animals and any(
+        r['group'] == 'FromEnvironment' and r['low'].startswith('occupation')
+        and _GRAZING_RE.search(r['low']) for r in act.rows)
+    if grazing_land and no_metals:
+        report(prefix + 'heavy metals', 'no heavy-metal emission',
+               'heavy metals (Cd, Cr, Cu, Hg, Ni, Pb, Zn) to agricultural soil and to water',
+               KIND_METALS_HERD, 'WARNING',
+               'The excreta deposited on the grazing land of this dataset carry the heavy metals '
+               'of the feed and mineral supplements'
+               + (f', and {"; ".join(r["name"] for r in carriers)} carry them onto the fodder '
+                  f'field' if carriers else '')
+               + f'. Part stays in the soil and part reaches water (SALCA heavy metals, as WFLDB: '
+                 f'{WFLDB}, section 3.9.9). The calculation needs the metal contents of the feed'
+               + (' and of the fertilisers' if carriers else '') + ', which are not given.',
+               ROW_BALANCE, activity=act.name)
+    elif carriers and no_metals:
         report(prefix + 'fertiliser heavy metals', 'no heavy metal to agricultural soil',
                'heavy metals (Cd, Cr, Cu, Hg, Ni, Pb, Zn) to agricultural soil and to water',
                KIND_METALS, 'WARNING',
@@ -1176,17 +1248,21 @@ def fossil_carbon(act, report, prefix, md_props):
         return
     present = act.emissions('Carbon dioxide, fossil', 'air')
     actual = sum(r['amount'] for r in present)
-    if actual >= expected * (1 - _CARBON_TOLERANCE):
+    if abs(actual / expected - 1) <= _CARBON_TOLERANCE:
         return
     place = (present[0]['compartment'], present[0]['subcompartment']) if len(present) == 1 \
         else FOSSIL_CO2[1:]
-    proposal = line(FOSSIL_CO2[0], *place, expected, 'kg',
-                    'The carbon of ' + ', '.join(r['name'] for r in sources)
-                    + ' emitted as CO2 (IPCC 2006, vol. 4, ch. 11).')
+    # Less CO2 than the carbon is computed in; more is only flagged: its
+    # source may be one this check does not know, so no amount is proposed.
+    too_much = actual > expected
+    proposal = '' if too_much else line(FOSSIL_CO2[0], *place, expected, 'kg',
+                                        'The carbon of ' + ', '.join(r['name'] for r in sources)
+                                        + ' emitted as CO2 (IPCC 2006, vol. 4, ch. 11).')
     report(prefix + sources[0]['name'],
            'no Carbon dioxide, fossil to air' if not present else
-           f'Carbon dioxide, fossil {_fmt(actual)} kg', proposal.partition(' -- ')[0],
-           KIND_FOSSIL_CO2, 'BLOCKING' if not present else 'WARNING',
+           f'Carbon dioxide, fossil {_fmt(actual)} kg',
+           f'Carbon dioxide, fossil {_fmt(expected)} kg' if too_much else proposal.partition(' -- ')[0],
+           KIND_FOSSIL_CO2, 'INFO' if too_much else 'BLOCKING' if not present else 'WARNING',
            'The carbon these inputs carry leaves as CO2 once they are applied or burned: '
            + '; '.join(parts) + '. '
            + ('A fuel bought as such needs its combustion emissions too -- or buy the '
@@ -1199,7 +1275,7 @@ def fossil_carbon(act, report, prefix, md_props):
 _SAME_MASS = 1e-3
 
 
-def pesticides(act, report, prefix, md_elem, known):
+def pesticides(act, report, prefix, md_elem, known, livestock=False):
     applied = act.inputs(lambda r: r['unit'] == 'kg' and not _operation(r) and (
         r['low'] in known or bool(_PLANT_PROTECTION_RE.search(r['low']))))
     if not applied:
@@ -1259,15 +1335,19 @@ def pesticides(act, report, prefix, md_elem, known):
         unmapped = [n for n in without if n not in mapped]
         report(prefix + 'pesticide inputs', 'no emission for: ' + ', '.join(without),
                '\n'.join(l.partition(' -- ')[0] for l in lines), KIND_PESTICIDE, 'BLOCKING',
-               'Every pesticide applied is emitted: OLCA-Pest (step 1) writes the emissions of '
-               'each active ingredient it maps, to air, water and soil. '
-               + (f'{", ".join(mapped)}: in the mapping tool, yet not emitted -- OLCA-Pest has not '
-                  f'run on the dataset as it now reads: a re-check does not run it, a full run '
-                  f'(run_pipeline.py) does. '
-                  if mapped else '')
-               + (f'{", ".join(unmapped)}: not in the mapping tool -- add them and re-run. '
-                  if unmapped else '')
-               + 'Or take ecoinvent\'s default, all of it to agricultural soil (the proposed fix).',
+               ('Every pesticide or veterinary active ingredient applied is emitted. OLCA-Pest '
+                '(Nemecek et al. 2022) has no class for animal production and is not applied to '
+                'livestock datasets, so the proposed fix is ecoinvent\'s default without a '
+                'pesticide model: all of it to agricultural soil.') if livestock else
+               ('Every pesticide applied is emitted: OLCA-Pest (step 1) writes the emissions of '
+                'each active ingredient it maps, to air, water and soil. '
+                + (f'{", ".join(mapped)}: in the mapping tool, yet not emitted -- OLCA-Pest has not '
+                   f'run on the dataset as it now reads: a re-check does not run it, a full run '
+                   f'(run_pipeline.py) does. '
+                   if mapped else '')
+                + (f'{", ".join(unmapped)}: not in the mapping tool -- add them and re-run. '
+                   if unmapped else '')
+                + 'Or take ecoinvent\'s default, all of it to agricultural soil (the proposed fix).'),
                ROW_BALANCE, proposal='\n'.join(lines), activity=act.name)
 
 
@@ -1486,37 +1566,89 @@ def land(act, report, prefix, md_elem, yield_of=stated_yield, livestock=False):
                    f'transformation or the occupation.', ROW_LAND, activity=act.name)
 
 
+def _grown(act, value, describe, needs):
+    """What the crop built of something, by the growth balance: its products'
+    less its seed's -- `value(properties)` per unit of flow, None where a
+    property (`needs`) is missing.  (total, [parts]), or None where a product
+    lacks it (not derivable); a seed without it is named, not counted."""
+    total, parts = 0.0, []
+    for r in act.products():
+        per_unit = value(act.properties.get((r['name'], r['group'])) or {})
+        if per_unit is None:
+            return None
+        total += r['amount'] * per_unit
+        parts.append(f"{r['name']} {_fmt(r['amount'])} {r['unit']} x {describe(per_unit)}")
+    for r in act.inputs(lambda r: bool(_SEED_RE.search(r['low']))):
+        per_unit = value(act.properties.get((r['name'], r['group'])) or {})
+        if per_unit is None:
+            parts.append(f"less {r['name']} (not counted: it has no {needs})")
+            continue
+        total -= r['amount'] * per_unit
+        parts.append(f"less {r['name']} {_fmt(r['amount'])} {r['unit']} x {describe(per_unit)}")
+    return total, parts
+
+
+def _carbon_per_unit(props):
+    dry, content = _number(props.get('dry mass')), _number(props.get('carbon content, non-fossil'))
+    return None if dry is None or content is None else dry * content
+
+
 def carbon_uptake(act, report, prefix):
     uptake = act.inputs(lambda r: r['name'] == 'Carbon dioxide, in air', 'FromEnvironment')
     if not uptake:
         return
-    carbon, parts = 0.0, []
-    for r in act.products():
-        mine = act.properties.get((r['name'], r['group'])) or {}
-        dry, content = _number(mine.get('dry mass')), _number(mine.get('carbon content, non-fossil'))
-        if dry is None or content is None:
-            return                          # a product without them: not derivable
-        carbon += r['amount'] * dry * content
-        parts.append(f"{r['name']} {_fmt(r['amount'])} {r['unit']} x dry mass {dry:g} x "
-                     f"carbon {content:g}")
+    grown = _grown(act, _carbon_per_unit, lambda c: f'{c:.4g} kg C (dry mass x carbon content)',
+                   'dry mass or carbon content')
+    if grown is None:
+        return
+    carbon, parts = grown
     for r in act.emissions(test=lambda r: r['name'] in _BIOGENIC_C):
         carbon += r['amount'] * _BIOGENIC_C[r['name']]
         parts.append(f"{r['name']} {_fmt(r['amount'])} kg")
     expected = carbon * CO2_PER_C
     actual = sum(r['amount'] for r in uptake)
-    if not expected or abs(actual / expected - 1) <= _CARBON_TOLERANCE:
+    if expected <= 0 or abs(actual / expected - 1) <= _CARBON_TOLERANCE:
         return
     row = uptake[0]
     proposal = line(row['name'], row['compartment'] or 'natural resource',
                     row['subcompartment'] or 'in air', expected, 'kg',
                     'The carbon of the products (dry mass x carbon content, non-fossil) and of '
-                    'the biogenic emissions, x 44/12.') if len(uptake) == 1 else ''
+                    'the biogenic emissions, less that of the seed, x 44/12.') if len(uptake) == 1 else ''
     report(prefix + row['name'], f'{_fmt(actual)} kg', f'{_fmt(expected)} kg', KIND_CO2_UPTAKE,
-           'WARNING',
+           'INFO',
            f'The CO2 taken up is the carbon that leaves in the products and the biogenic '
-           f'emissions: {"; ".join(parts)}, x 44/12 = {_fmt(expected)} kg -- the dataset takes '
-           f'up {_fmt(actual)} kg ({actual / expected:.3g} times). Residues left on the field '
-           f'are not counted.', ROW_BALANCE, proposal=proposal, activity=act.name)
+           f'emissions, less the carbon the seed brings: {"; ".join(parts)}, x 44/12 = '
+           f'{_fmt(expected)} kg -- the dataset takes up {_fmt(actual)} kg ({actual / expected:.3g} '
+           f'times). Residues left on the field are not counted, unless their carbon is given as '
+           f'Organic carbon to soil.', ROW_BALANCE, proposal=proposal, activity=act.name)
+
+
+def energy_uptake(act, report, prefix):
+    """The energy the crop takes up is the energy its products carry (their
+    heating value, net, as the LCIA team's growth balance has it), less the
+    seed's."""
+    uptake = act.inputs(lambda r: r['name'] == ENERGY_UPTAKE, 'FromEnvironment')
+    if not uptake:
+        return
+    grown = _grown(act, lambda p: _number(p.get('heating value, net')),
+                   lambda e: f'{e:.4g} MJ (heating value, net)', 'heating value')
+    if grown is None:
+        return
+    expected, parts = grown
+    actual = sum(r['amount'] for r in uptake)
+    if expected <= 0 or abs(actual / expected - 1) <= _CARBON_TOLERANCE:
+        return
+    row = uptake[0]
+    proposal = line(row['name'], row['compartment'] or 'natural resource',
+                    row['subcompartment'] or 'biotic', expected, 'MJ',
+                    'The heating value, net of the products, less that of the seed.') \
+        if len(uptake) == 1 else ''
+    report(prefix + row['name'], f'{_fmt(actual)} MJ', f'{_fmt(expected)} MJ', KIND_ENERGY_UPTAKE,
+           'INFO',
+           f'The energy taken up is the energy that leaves in the products, less the energy the '
+           f'seed brings: {"; ".join(parts)} = {_fmt(expected)} MJ -- the dataset takes up '
+           f'{_fmt(actual)} MJ ({actual / expected:.3g} times).', ROW_BALANCE, proposal=proposal,
+           activity=act.name)
 
 
 def _pct(share) -> str:
@@ -1714,22 +1846,26 @@ def livestock(act, report, prefix, md_props=None, md_inter=None) -> bool:
                         f'intake: {intake["how"]}. Ym: {ym_how} ({WFLDB}, section 3.9.6.1, '
                         f'Tab. 10).') if enteric else ''
 
-    # The nitrogen oxides the manure's ammonia gives: 40 % of the N
-    # volatilised to its 60 % -- where the fertiliser N is too little to
+    # The nitrogen oxides that go with the manure's ammonia: 0.015 kg NOx-N
+    # for each 0.197 kg NH3-N -- where the fertiliser N is too little to
     # matter, so the ammonia is the manure's.
     nh3_n = sum(r['amount'] for r in nh3) * NH3_N
     nox_a = nox_b = nh3_b = None
+    total_share = NH3_N_PER_N + NOX_N_PER_N
     if nh3_n and at_most <= _FERTILISER_SHARE * nh3_n:
         nox_a = (nh3_n * NOX_N_PER_NH3_N + fertiliser_n * NOX_N_PER_FERTILISER_N) * NO2_PER_N
-        nh3_b = sum(r['amount'] for r in nh3) * 0.60
-        nox_b = (nh3_n * 0.40 + fertiliser_n * NOX_N_PER_FERTILISER_N) * NO2_PER_N
+        nh3_b = sum(r['amount'] for r in nh3) * NH3_N_PER_N / total_share
+        nox_b = (nh3_n * NOX_N_PER_N / total_share
+                 + fertiliser_n * NOX_N_PER_FERTILISER_N) * NO2_PER_N
     fertiliser = (f' + {_fmt(fertiliser_n)} kg fertiliser N x 0.012' if fertiliser_n else '')
-    split = f'({WFLDB}, sections 3.9.3.2 and 3.9.4, after EEA 2016)'
+    split = f'({IPCC_8A1})'
     nox_line = line('Nitrogen oxides', *_AIR, nox_a, 'kg',
-                    'The nitrogen volatilised from the manure, 60 % as NH3 and 40 % as NOx: '
-                    + (f'({_fmt(nh3_n)} kg NH3-N x 0.4 / 0.6{fertiliser}) x 46 / 14 = {_fmt(nox_a)} kg'
-                       if fertiliser_n else
-                       f'{_fmt(nh3_n)} kg NH3-N in the ammonia x 0.4 / 0.6 x 46 / 14 = {_fmt(nox_a)} kg')
+                    'The nitrogen volatilised from the manure, 0.015 kg NOx-N for each 0.197 kg '
+                    'NH3-N: '
+                    + (f'({_fmt(nh3_n)} kg NH3-N x 0.015 / 0.197{fertiliser}) x 46 / 14 = '
+                       f'{_fmt(nox_a)} kg' if fertiliser_n else
+                       f'{_fmt(nh3_n)} kg NH3-N in the ammonia x 0.015 / 0.197 x 46 / 14 = '
+                       f'{_fmt(nox_a)} kg')
                     + f' as NO2 per {product} {split}.') if nox_a else ''
 
     # The enteric methane, missing: computed and written.
@@ -1825,30 +1961,33 @@ def livestock(act, report, prefix, md_props=None, md_inter=None) -> bool:
         if abs(now / nox_a - 1) > _MODEL_OFF:
             options = []
             if len(nox) == 1:
-                options.append(('The ammonia is the 60 % of the N volatilised: NOx from it', nox_line))
+                options.append(('The ammonia is the NH3 part of the N volatilised: NOx from it',
+                                nox_line))
             if len(nox) == 1 and len(nh3) == 1:
                 options.append((
-                    'The ammonia stands for all the N volatilised: split it 60 % NH3, 40 % NOx',
+                    'The ammonia stands for all the N volatilised (NH3 and NOx): split it',
                     '; '.join((
                         line('Ammonia', *_AIR, nh3_b, 'kg',
-                             f'60 % of the N volatilised from the manure, as NH3: the '
-                             f'{_fmt(nh3[0]["amount"])} kg of ammonia it stood for x 0.6 = '
-                             f'{_fmt(nh3_b)} kg {split}.'),
+                             f'The NH3 part of the N volatilised from the manure, 0.197 of 0.212: '
+                             f'the {_fmt(nh3[0]["amount"])} kg of ammonia it stood for x 0.197 / '
+                             f'0.212 = {_fmt(nh3_b)} kg {split}.'),
                         line('Nitrogen oxides', *_AIR, nox_b, 'kg',
-                             '40 % of the N volatilised from the manure, as NOx: '
-                             + (f'({_fmt(nh3_n)} kg N x 0.4{fertiliser}) x 46 / 14' if fertiliser_n
-                                else f'{_fmt(nh3_n)} kg N x 0.4 x 46 / 14')
+                             'The NOx part of the N volatilised from the manure, 0.015 of 0.212: '
+                             + (f'({_fmt(nh3_n)} kg N x 0.015 / 0.212{fertiliser}) x 46 / 14'
+                                if fertiliser_n else f'{_fmt(nh3_n)} kg N x 0.015 / 0.212 x 46 / 14')
                              + f' = {_fmt(nox_b)} kg as NO2 {split}.')))))
             report(prefix + 'Nitrogen oxides', f'{_fmt(now)} kg', f'{_fmt(nox_a)} kg',
                    KIND_LIVESTOCK_CALC, 'WARNING',
-                   f'WFLDB splits the nitrogen volatilised from manure 60 % as NH3 and 40 % as NOx '
-                   f'{split}: with the dataset\'s {_fmt(sum(r["amount"] for r in nh3))} kg of '
-                   f'ammonia ({_fmt(nh3_n)} kg N), the nitrogen oxides are {_fmt(nox_a)} kg as NO2 '
-                   f'per {product}, and the dataset has {_fmt(now)} kg ({now / nox_a:.3g} times '
-                   f'it). Where its ammonia stands for all the nitrogen volatilised (NH3 and NOx '
-                   f'together), the split gives {_fmt(nh3_b)} kg of ammonia and {_fmt(nox_b)} kg '
-                   f'of nitrogen oxides instead.'
-                   + (' A crop\'s ratio to the N2O is no animal\'s.' if any(
+                   f'IPCC 2019 gives 0.197 kg NH3-N and 0.015 kg NOx-N per kg of manure N '
+                   f'volatilised {split}: with the dataset\'s '
+                   f'{_fmt(sum(r["amount"] for r in nh3))} kg of ammonia ({_fmt(nh3_n)} kg N), the '
+                   f'nitrogen oxides are {_fmt(nox_a)} kg as NO2 per {product}, and the dataset has '
+                   f'{_fmt(now)} kg ({now / nox_a:.3g} times it). Where its ammonia stands for all '
+                   f'the nitrogen volatilised (NH3 and NOx together), the split gives '
+                   f'{_fmt(nh3_b)} kg of ammonia and {_fmt(nox_b)} kg of nitrogen oxides instead.'
+                   + (' The dataset derives the nitrogen oxides from the dinitrogen monoxide, a '
+                      'ratio taken from crop datasets that does not describe emissions from '
+                      'manure.' if any(
                        re.search(r'dinitrogen monoxide|\bN2O\b', r['comment'], re.I) for r in nox) else ''),
                    ROW_NITROGEN, proposal=nox_line if len(nox) == 1 else '',
                    options=tuple(options), activity=act.name)
@@ -1908,10 +2047,47 @@ def check(sheets: dict, report, prefix: str, livestock_dataset: bool = False,
     for act in activities(sheets):
         known = frozenset(known_pesticides)
         animals = livestock_dataset and livestock(act, report, prefix, md_props, md_inter)
-        water(act, report, prefix, settings, livestock_dataset)
+        _balance(water, act, report, prefix, settings, livestock_dataset)
         nutrients(act, report, prefix, md_elem, md_props, model, settings, animals)
-        fossil_carbon(act, report, prefix, md_props)
-        pesticides(act, report, prefix, md_elem, known)
+        _balance(fossil_carbon, act, report, prefix, md_props)
+        pesticides(act, report, prefix, md_elem, known, livestock_dataset)
         packaging(act, report, prefix, known)
         land(act, report, prefix, md_elem, livestock=livestock_dataset)
-        carbon_uptake(act, report, prefix)
+        _balance(carbon_uptake, act, report, prefix)
+        _balance(energy_uptake, act, report, prefix)
+        machinery(act, report, prefix)
+
+
+def machinery(act, report, prefix):
+    """A machine given in kg where ecoinvent models its field operation per
+    hectare (MACHINERY_OPERATIONS), and a field operation whose passes were
+    calculated from such a machine: the provider is asked what each
+    represents -- the operations, their passes, their diesel."""
+    for r in act.inputs(lambda r: r['unit'] == 'kg'):
+        machine = re.sub(r'\s+production$', '', r['low'])
+        operation = MACHINERY_OPERATIONS.get(machine)
+        if operation:
+            report(prefix + r['name'], f'{machine}, {_fmt(r["amount"])} kg', operation,
+                   KIND_MACHINERY, 'ACCEPTABLE_FOR_NOW',
+                   f'"{r["name"]}" is the {machine} used on the farm, {_fmt(r["amount"])} kg per '
+                   f'unit of product. ecoinvent models this work as the field operation '
+                   f'"{operation}" per ha, which includes the machine, the tractor and the diesel.',
+                   ROW_BALANCE, activity=act.name)
+    for r in act.inputs(lambda r: r['unit'] == 'ha'):
+        derived = _FROM_MACHINERY_RE.search(r['comment'])
+        if derived:
+            passes, kind, source = derived.groups()
+            report(prefix + r['name'], f'{passes} {kind} passes per ha, from the {source}', '',
+                   KIND_MACHINERY, 'ACCEPTABLE_FOR_NOW',
+                   f'"{r["name"]}" was calculated from the {source} the data give: {passes} {kind} '
+                   f'passes per ha.', ROW_BALANCE, activity=act.name)
+
+
+def _balance(rule, act, *args) -> None:
+    """A balance is a flag, never a stop: one that cannot be computed says so
+    and the review goes on."""
+    try:
+        rule(act, *args)
+    except Exception as exc:
+        print(f'  WARNING: {act.name}: the {rule.__name__.replace("_", " ")} balance was not '
+              f'checked ({exc.__class__.__name__}: {exc})')

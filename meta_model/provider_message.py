@@ -135,6 +135,19 @@ def _fig(value) -> str:
     return f'{value:,.0f}' if abs(value) >= 1000 else f'{value:.3g}'
 
 
+def _figs(a, b) -> tuple:
+    """Two figures that differ, as few digits as still show it: 0.00526 and
+    0.00523, not 0.005261576291 and 0.00523422."""
+    a, b = _number(a), _number(b)
+    if a is None or b is None:
+        return _fig(a), _fig(b)
+    for digits in range(3, 9):
+        x, y = f'{a:.{digits}G}', f'{b:.{digits}G}'
+        if x != y:
+            break
+    return x, y
+
+
 # ── The datasets a point concerns ───────────────────────────────────────────
 
 def _crop_of(name: str) -> str:
@@ -220,11 +233,33 @@ def _topic(column) -> str:
     return words[:1].upper() + words[1:]
 
 
+def _subject(column) -> tuple:
+    """(what a comment is about, which comment) as a reviewer names them:
+    ('"Nitrate" to ground water', 'comment'), ('"quicklime, milled,
+    packed", water in wet mass', 'comment'); the topic and 'comment'
+    for any other column."""
+    parsed = comments.parse_address(_clean(column)) if _clean(column).startswith(
+        comments.CELL_PREFIX) else None
+    if not parsed:
+        return _topic(column), 'comment'
+    sheet, cell_column, key, _nth = parsed
+    what = 'comment' if cell_column == 'comment' else cell_column.lower()
+    name, _, rest = key.partition(' :: ')
+    if sheet == 'exchanges':
+        return f'"{name}" {comments.place_words(rest)}'.strip(), what
+    if sheet == 'properties':
+        return f'"{name}", {rest}', what
+    if sheet == 'meta':
+        field = cell_column.split('_')[-1]
+        return FIELDS.get(cell_column) or FIELDS.get(field) or _topic(column), 'text'
+    return f'Parameter "{key}"', what
+
+
 def _readable(note) -> str:
     """A finding's note without the review's own vocabulary: its first two
     sentences that speak to the provider."""
     text = _INTERNAL_BITS_RE.sub('', _clean(note).split('\n')[0]).replace(' -- ', '; ')
-    sentences = [s for s in re.split(r'(?<=[.!?])\s+', text)
+    sentences = [s for s in _SENTENCE_SPLIT_RE.split(text)
                  if s.strip() and not _INTERNAL_SENTENCE_RE.search(s)]
     return _sentence(' '.join(sentences[:2]))
 
@@ -298,7 +333,9 @@ def _done(history: pd.DataFrame, labels: dict, products: dict) -> list:
 def _period(text) -> str:
     """'2018 - 2018' -> '2018'."""
     match = re.fullmatch(r'\s*(\S+)\s*-\s*(\S+)\s*', _clean(text))
-    return match.group(1) if match and match.group(1) == match.group(2) else _clean(text)
+    if match:
+        return match.group(1) if match.group(1) == match.group(2) else f'{match[1]}–{match[2]}'
+    return _clean(text)
 
 
 def _internal(kind) -> bool:
@@ -310,6 +347,7 @@ _CARBON_PART_RE = re.compile(r'(?P<name>[^;:]+?) (?P<amount>[\d.eE+-]+) kg x (?P
 _KG_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*kg\b')
 _M2_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*m2\b')
 _M3_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*m3\b')
+_MJ_RE = re.compile(r'([-+]?\d[\d,]*\.?\d*(?:[eE][-+]?\d+)?)\s*MJ\b')
 _LAND_USE_RE = re.compile(r'occupies (?P<occupied>.+?) but transforms land to (?P<to>.+?):')
 
 
@@ -540,6 +578,25 @@ def _request(action: dict) -> str | None:
     item = _topic(sample.column)
     found, expected, note = _clean(f.found), _clean(f.expected), _clean(f.note)
     found = re.sub(r' 00:00:00\b', '', found)
+    if kind == io_rules.KIND_MACHINERY:
+        flow = _flow(f.column)
+        if not expected:                    # a field operation calculated from machinery
+            return (f'"{flow}" ({where}): we calculated it from the machinery the data give '
+                    f'({found}). Please confirm which operations are done and how many passes.')
+        machine = found.split(',')[0]
+        return (f'"{flow}" ({where}): this is the {machine} used on the farm, given in kg, while '
+                f'ecoinvent models the work as the field operation "{expected}" per hectare (the '
+                f'machine, the tractor and the diesel included). Please explain what this flow '
+                f'represents: which operations, how many passes per hectare, and whether their '
+                f'diesel is already in the farm diesel.')
+    if kind == 'exchange name is not an ecoinvent product' and _machinery_flow(f.column):
+        return None                         # asked as machinery (KIND_MACHINERY)
+    if kind == 'reference product missing':
+        return (f'Reference product ({where}): the dataset has no reference product. What is the '
+                f'product, and its production volume?')
+    if kind == 'production volume missing':
+        return (f'Production volume ({where}): "{_flow(f.column)}" has no production volume. What is '
+                f'the annual production in the geography, and its source?')
     if kind == 'price missing':
         return (f'{item} price ({where}): the dataset gives no price for this product, so the '
                 f'economic allocation cannot be calculated. Please give its price, with the currency '
@@ -550,9 +607,10 @@ def _request(action: dict) -> str | None:
                 f'are needed for the mass and carbon balances of every dataset that uses it.')
     regime = _WATER_REGIME_RE.search(note)
     if regime:
-        return (f'Water regime ({where}): the text says the crop is {regime["said"]}, but the '
-                f'inventory has {"irrigation" if regime["has"] == "an" else "no irrigation"}. Is the '
-                f'crop irrigated or rainfed? Please correct the text or the inventory.')
+        return (f'Water regime ({where}): the description says {regime["said"]}, but '
+                + ('irrigation is included in the inventory' if regime['has'] == 'an' else
+                   'the inventory has no irrigation')
+                + '. Please clarify.')
     if kind == 'property deviates from Master Data':
         return (f'{item} properties ({where}): some differ from the ecoinvent Master Data ({found}). '
                 f'If they are measured values, please give their source; otherwise we will use the '
@@ -570,18 +628,16 @@ def _request(action: dict) -> str | None:
     if kind == 'the dates and timePeriodComment disagree':
         dates = re.sub(r'^dates\s+', '', found)
         said = re.sub(r'^timePeriodComment says\s+', '', expected)
-        return (f'Time period ({where}): the dataset dates are {dates}, but the time period comment '
-                f'says {said}. Which period do the data represent?')
+        return (f'Time period ({where}): the time period is {_period(dates)}, but the comment says '
+                f'{_period(said)}. Please align the two.')
     if kind == 'production volume source outside the dataset period':
         volume = [int(y) for y in re.findall(r'\b(?:19|20)\d\d\b', found)]
         period = [int(y) for y in re.findall(r'\b(?:19|20)\d\d\b', expected)]
         later = bool(volume and period) and min(volume) > max(period)
-        return (f'Production volume ({where}): it refers to {_period(found)}, while the dataset '
-                f'covers {_period(expected)}. '
-                + ('Do you have a figure for the dataset period? Otherwise, please confirm that this '
-                   'one represents it.' if later else
-                   'Do you have a more recent figure? Otherwise, please confirm that it is the best '
-                   'available.'))
+        return (f'Production volume ({where}): the production volume is from {_period(found)}, while '
+                f'the dataset covers {_period(expected)}. '
+                + ('Is there a figure for the dataset period?' if later else
+                   'Is there a more recent figure?'))
     if kind == 'yield line missing':
         return (f'Yield ({where}): the yield is not stated. Please give it in kg per hectare: the '
                 f'land occupation and transformation and the field operations per kg are calculated '
@@ -625,6 +681,13 @@ def _request(action: dict) -> str | None:
                 f'(cadmium, chromium, copper, lead, mercury, nickel, zinc) onto the field, but no heavy '
                 f'metal emission to soil or water is reported. Please add them, for example '
                 f'calculated with the SALCA heavy metal model.')
+    if kind == io_rules.KIND_METALS_HERD:
+        return (f'Heavy metals ({where}): the excreta on the grazing land carry the heavy metals of '
+                f'the feed and mineral supplements (cadmium, chromium, copper, lead, mercury, nickel, '
+                f'zinc), and so does the phosphorus fertiliser where fodder crops are grown, but no '
+                f'heavy metal emission to soil or water is reported. Please give the metal contents '
+                f'of the feed, supplements and fertilisers (mg per kg of dry matter), or confirm that '
+                f'heavy metals are left out.')
     if kind == io_rules.KIND_PESTICIDE:
         names = found.replace('no emission for: ', '')
         return (f'Pesticide emissions ({where}): no emission is reported for {names}. Every pesticide '
@@ -635,11 +698,15 @@ def _request(action: dict) -> str | None:
         return (f'Packaging ({where}): the {what} applied come packaged, but the packaging is not in '
                 f'the dataset. Please give the packaging material (kg per kg of {what[:-1]} applied).')
     if kind == io_rules.KIND_CO2_UPTAKE:
-        return (f'CO2 uptake ({where}): the CO2 the crop takes up from the air should equal the carbon '
-                f'that leaves in the harvested products (and in biogenic emissions), i.e. '
-                f'{_fig(_figure_in(expected))} kg of CO2, but the dataset gives '
-                f'{_fig(_figure_in(found))} kg. Please check the "Carbon dioxide, in air" amount, or '
-                f'the dry mass and carbon content of the product.')
+        return (f'"Carbon dioxide, in air" ({where}): the dataset takes up '
+                f'{_fig(_figure_in(found))} kg, but the carbon in the harvested products gives '
+                f'{_fig(_figure_in(expected))} kg. Please check the uptake, or the dry mass and '
+                f'carbon content of the products.')
+    if kind == io_rules.KIND_ENERGY_UPTAKE:
+        return (f'"Energy, gross calorific value, in biomass" ({where}): the dataset takes up '
+                f'{_fig(_figure_in(found, _MJ_RE))} MJ, but the heating value of the harvested '
+                f'products gives {_fig(_figure_in(expected, _MJ_RE))} MJ. Please check the uptake, '
+                f'or the heating value of the products.')
     if kind == io_rules.KIND_LIVESTOCK:
         missing = found.replace('missing: ', '')
         return (f'Livestock emissions ({where}): the dataset has no {missing}. Animals emit methane '
@@ -661,11 +728,11 @@ def _request(action: dict) -> str | None:
                 f'figure, or tell us the method it was calculated with.')
     if kind == io_rules.KIND_LIVESTOCK_CALC:
         return (f'Nitrogen oxides ({where}): the dataset gives {_fig(_figure_in(found))} kg. The '
-                f'WFLDB guidelines take 40 % of the nitrogen lost from manure as gas to be nitrogen '
-                f'oxides and 60 % ammonia; with the dataset\'s ammonia this gives '
-                f'{_fig(_figure_in(expected))} kg. Does your ammonia figure stand for the ammonia '
-                f'alone, or for all the nitrogen lost as gas (then we split it 60 % ammonia, 40 % '
-                f'nitrogen oxides)? Please also tell us how the nitrogen oxides were calculated.')
+                f'IPCC 2019 Refinement gives 0.015 kg of nitrogen as nitrogen oxides for every '
+                f'0.197 kg of nitrogen as ammonia from manure (Vol. 4, Ch. 11, Table 8A.1); with '
+                f'the dataset\'s ammonia this gives {_fig(_figure_in(expected))} kg. We propose to '
+                f'use this figure. Please confirm, or tell us how your nitrogen oxides were '
+                f'calculated.')
     if kind == 'organic production with synthetic nitrogen fertiliser':
         used = re.search(r'the inventory has:\s*(.+?)\.?$', note)
         return (f'Organic production ({where}): the dataset is organic, but its inventory includes '
@@ -679,6 +746,12 @@ def _request(action: dict) -> str | None:
                 + (f'{match.group(1)} times (amounts {listed})' if match else 'more than once')
                 + '. If these are parts of one total, please say in the comment what each part is, '
                   'and we will merge them; otherwise, please tell us which one is right.')
+    if kind == 'part of a merged flow not described':
+        return (f'{item}: it was given as several separate rows, which we added up into one '
+                f'(ecoinvent takes one row per flow and place); the comment lists each part, but '
+                f'for {found.replace(" not described in the data", "")} the data do not say what '
+                f'it is. Please tell us what each part is (for example enteric fermentation and '
+                f'manure management) and its source.')
     if kind.startswith('Short-form citations'):
         cited = re.findall(r"'([^']+)'", found)
         return (f'Sources ({where}): some sources are cited only in short form'
@@ -726,19 +799,28 @@ def _request(action: dict) -> str | None:
         options = expected.replace(' or ', ', ')
         return (f'Geography ({where}): "{found}" is not an ecoinvent geography. Which region do the '
                 f'data represent' + (f': {options}?' if options else '?'))
+    subject, comment = _subject(sample.column)
     if kind == comments.KIND_CALCULATION:
-        return (f'{item} ({where}): the calculation "{found}" comes out at {_fig(_number(expected))}. '
-                f'Which figure is right? Please correct the comment or the amount.')
+        stated = found.rpartition('=')[2].strip()
+        result, given = _figs(expected, stated)
+        return (f'{subject} ({where}): in the {comment}, "{found}" gives {result}, not {given}. '
+                f'Please check.')
     if kind == comments.KIND_FIGURE:
-        return (f'{item} ({where}): it gives {found.split(";")[0].replace(" in the comment", "")}, '
-                f'but the amount is {found.split("amount ")[-1]}. Which one is right?')
+        said, _, amount = found.partition(' in the comment; amount ')
+        said_n, unit = (said.split(' ', 1) + [''])[:2]
+        amount_n = amount.split(' ', 1)[0]
+        said_f, amount_f = _figs(said_n, amount_n)
+        value = 'value' if 'properties.' in _clean(f.column) else 'amount'
+        return (f'{subject} ({where}): the {comment} says {said_f} {unit}'.rstrip()
+                + f' and the {value} is {amount_f} {unit}'.rstrip()
+                + '. Which one is right?')
     if kind == comments.KIND_ZERO:
         said, _, amount = found.partition('; amount ')
-        return (f'{item} ({where}): it says {said}, but the amount is {amount}. Please correct the '
-                f'comment, or the amount if it should be zero.')
+        return (f'{subject} ({where}): the {comment} says {said}, but the amount is {amount}. '
+                f'Please align the two.')
     if kind == comments.KIND_SOURCE:
-        return (f'{item} ({where}): it refers to {found} without naming it. Please give the full '
-                f'reference: author(s), title, publisher, year, and a URL or DOI.')
+        return (f'{subject} ({where}): the {comment} refers to {found} without naming it. Please '
+                f'add the full reference (authors, title, publisher, year, URL or DOI).')
     if kind == comments.KIND_NO_COMMENT:
         count, _, names = found.partition(': ')
         return (f'Exchange comments ({where}): {count} have no comment ({names}). Please say for '
@@ -769,11 +851,12 @@ def _requests(actions: list, names: list) -> list:
     activities = collections.defaultdict(set)
     for action in actions:
         if len(action['datasets']) == 1 and _clean(action['finding'].activity):
-            activities[action['datasets'][0]].add(_clean(action['finding'].activity))
+            activities[action['datasets'][0]].update(
+                action.get('activities') or [_clean(action['finding'].activity)])
     several = {label for label, acts in activities.items() if len(acts) > 1 and label not in acts}
     shown = [n for n in names if n not in several] + sorted(
         {a for label in several for a in activities[label]})
-    actions = [{**a, 'datasets': [_clean(a['finding'].activity)]}
+    actions = [{**a, 'datasets': a.get('activities') or [_clean(a['finding'].activity)]}
                if len(a['datasets']) == 1 and a['datasets'][0] in several
                and _clean(a['finding'].activity) else a for a in actions]
     # Kinds asked together, at the place of their first row: one formula's
@@ -838,7 +921,7 @@ def own_products(sheets: dict) -> dict:
 
 
 def lines(project: str, actions: list, history: pd.DataFrame, labels: dict,
-          products: dict) -> list:
+          products: dict, done: list | None = None) -> list:
     """The message, one paragraph per line, for the top of the Verdict sheet.
 
     actions   the Action_list rows: {'issue', 'severity', 'datasets' (names),
@@ -846,9 +929,11 @@ def lines(project: str, actions: list, history: pd.DataFrame, labels: dict,
     history   the change log (Changes Applied)
     labels    {dataset workbook: its name in the review}
     products  {dataset workbook: own_products(...)}
+    done      the corrections to list, as Changes Applied groups them; without
+              it, read off the history
     """
     names = sorted(labels.values())
-    done = _done(history, labels, products)
+    done = _done(history, labels, products) if done is None else done
     needed = _requests(actions, names)
     out = [f'Subject: {project} datasets: corrections applied and open points', '',
            'Dear [Name],', '',
@@ -863,5 +948,196 @@ def lines(project: str, actions: list, history: pd.DataFrame, labels: dict,
                     'have these points, we can finalise the datasets.']
     else:
         out += ['', 'Nothing further is needed from you: the datasets are ready to be finalised.']
+    out += ['', 'Best regards,', '[Your name]']
+    return out
+
+
+# ── The review's two sheets, and the email made of them ────────────────────
+# What the review shows a reader is what the email says: each open point one
+# short question (the Action_list's Question), each correction one sentence
+# (Changes Applied).  The email is written from the texts the workbook holds,
+# so the two never differ.
+
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[.?!])(?<!e\.g\.)(?<!i\.e\.)\s+(?=[A-Z"(])')
+
+
+def _short_question(body: str) -> str:
+    """What was found and the question, from a longer request: its first
+    sentence, if it is not the question, and its first question or 'please'
+    sentence."""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(_clean(body)) if s.strip()]
+    if not sentences:
+        return ''
+    asks = [s for s in sentences if s.endswith('?') or s.lower().startswith('please')]
+    first = sentences[0]
+    if not asks:
+        return ' '.join(sentences[:2])
+    return asks[0] if first == asks[0] else f'{first} {asks[0]}'
+
+
+def question(action: dict) -> tuple:
+    """(topic, question) of one Action_list row, for a reader outside the
+    review: what is needed in one or two sentences, its figures included."""
+    kind = action['issue']
+    f = action['finding']
+    item = _topic(f.column).strip('"')
+    found, expected = _clean(f.found), _clean(f.expected)
+    names = re.findall(r'(?:^|;\s*|:\s*)([^;:()]+?)(?:\s*\([^)]*\))?(?=;|$)', found.split(':', 1)[-1])
+    names = [n.strip() for n in names if n.strip()]
+    if kind == 'mandatory properties missing':
+        missing = _join([p for p in found.replace('missing: ', '').split(', ') if p != 'wet mass'],
+                        quote=False)
+        return (f'{item}: properties', f'What are its {missing or "missing properties"} '
+                                       f'(per kg of product)?')
+    if kind == io_rules.KIND_METALS_HERD:
+        return ('Heavy metals', 'What are the heavy-metal contents (Cd, Cr, Cu, Hg, Ni, Pb, Zn; mg '
+                                'per kg dry matter) of the feed, supplements and fertilisers? Or '
+                                'should heavy metals be left out?')
+    if kind == io_rules.KIND_METALS:
+        return ('Heavy metals', 'What are the heavy-metal contents of the fertilisers applied? Or '
+                                'should heavy metals be left out?')
+    if kind == io_rules.KIND_LIVESTOCK_CALC and 'Nitrogen oxides' in _flow(f.column):
+        return ('Nitrogen oxides',
+                f'The dataset has {_fig(_figure_in(found))} kg. Can we use '
+                f'{_fig(_figure_in(expected))} kg, calculated from its ammonia with IPCC 2019 '
+                f'(Vol. 4, Ch. 11, Table 8A.1)?')
+    if kind == 'uncertainty or pedigree missing':
+        count = re.search(r'(\d+) exchange', _clean(f.note))
+        return ('Uncertainty', f'{count.group(1) + " exchanges have" if count else "Some exchanges have"} '
+                               f'no uncertainty or pedigree scores. Do you have them, or may we '
+                               f'score them from the data quality information of the study?')
+    if kind == 'exchange without a comment':
+        flows = re.sub(r'^\d+ of \d+ exchanges:\s*', '', found)
+        return ('Comments', f'How were the amounts of {flows} obtained? Please give the source or '
+                            f'the calculation.')
+    if kind == 'zero-amount exchanges':
+        return ('Zero amounts', f'{found} {"has" if ";" not in found else "have"} an amount of 0. '
+                                f'May we delete {"it" if ";" not in found else "them"}?')
+    if kind == 'product name not an ecoinvent product':
+        return ('Product names', f'"{item}" is not an existing ecoinvent product. Should it be '
+                                 f'created as a new product?')
+    if kind == 'exchange name is not an ecoinvent product':
+        if _machinery_flow(f.column):
+            return (item, '')               # asked as machinery (KIND_MACHINERY)
+        return (item, f'"{item}" is not an ecoinvent product name. Which ecoinvent product does it '
+                      f'stand for?')
+    text = _request(action)
+    if not text:
+        return (item, _first_sentence(f.note))
+    head, _, body = text.partition('({where}):')
+    if not body:
+        head, body = item, text
+    return (head.strip() or item, _short_question(body.replace('{where}', 'the dataset')))
+
+
+def _machinery_flow(column) -> bool:
+    """A machine standing for one field operation ('harvester production')."""
+    machine = re.sub(r'\s+production$', '', _flow(column).lower())
+    return machine in io_rules.MACHINERY_OPERATIONS
+
+
+def _crop_list(actions: list) -> str:
+    """The crops several points concern: 'barley, maize and wheat grain'."""
+    crops = sorted({_crop_of(a) for action in actions
+                    for a in (action.get('activities') or [action['finding'].activity])
+                    if _clean(a)})
+    return _join(crops, quote=False)
+
+
+def combined_request(kind: str, actions: list) -> tuple | None:
+    """(topic, request) asking once what several points of one kind ask
+    each -- 'the production volume of all reference products' -- or None
+    where the points need their own figures to be answered."""
+    if len(actions) < 2:
+        return None
+    flows = list(dict.fromkeys(_flow(a['finding'].column) for a in actions))
+    crops = _crop_list(actions)
+    if kind == 'production volume missing':
+        return ('Production volume', f'Please give the production volume of all reference products '
+                                     f'({_join(flows)}): the annual production in the geography, '
+                                     f'with its source.')
+    if kind == 'reference product missing':
+        return ('Reference product', f'The datasets of {crops} have no reference product. What are '
+                                     f'the products and their production volumes?')
+    if kind == io_rules.KIND_MACHINERY:
+        # Machines given in kg (their finding names the operation) and field
+        # operations calculated from them (it does not).
+        given = list(dict.fromkeys(_flow(a['finding'].column) for a in actions
+                                   if _clean(a['finding'].expected)))
+        derived = list(dict.fromkeys(_flow(a['finding'].column) for a in actions
+                                     if not _clean(a['finding'].expected)))
+        if not given:
+            return ('Machinery', f'We calculated {_join(derived)} from the machinery the data give. '
+                                 f'Please confirm which operations are done and how many passes.')
+        return ('Machinery', f'The farm machinery is given in kg ({_join(given)})'
+                + (f', and {_join(derived)} was calculated from the machinery' if derived else '')
+                + '. ecoinvent models field work as field operations per hectare (for example '
+                  '"combine harvesting"), which include the machine, the tractor and the diesel. '
+                  'Please explain what each flow represents: which operations are done, how many '
+                  'passes per hectare, and whether their diesel is already in the farm diesel.')
+    if kind == comments.KIND_FIGURE:
+        items = list(dict.fromkeys(_subject(a['finding'].column)[0] for a in actions))
+        return ('Comments', f'In {len(items)} comments the figure differs from the amount '
+                            f'({_join(items[:6], quote=False)}'
+                            + (', …' if len(items) > 6 else '') + '). Please align them.')
+    if kind == io_rules.KIND_FOSSIL_CO2:
+        return ('Fossil CO2', f'In the datasets of {crops}, the fossil CO2 differs from the carbon '
+                              f'of the urea, lime and fuel applied (IPCC 2006). Please check the '
+                              f'fossil CO2 of each.')
+    if kind == 'flow entered more than once':
+        return ('Repeated flows', f'{_join(flows)} {"is" if len(flows) == 1 else "are"} entered '
+                                  f'more than once in the datasets of {crops}. If the rows are parts '
+                                  f'of one total, please say in the comment what each part is; '
+                                  f'otherwise, which one is right?')
+    if kind == 'name and dataset text disagree' and all(
+            _WATER_REGIME_RE.search(_clean(a['finding'].note)) for a in actions):
+        said = _WATER_REGIME_RE.search(_clean(actions[0]['finding'].note))['said']
+        return ('Water regime', f'The descriptions of {crops} say {said}, but irrigation is '
+                                f'included in the inventory. Please clarify.')
+    if kind == 'mandatory properties missing':
+        return ('Properties', f'Some properties are missing for {_join(flows)}. Please give them '
+                              f'(per kg of product).')
+    if kind == 'price missing':
+        return ('Prices', f'Please give the price of {_join(flows)}, with the currency and year.')
+    return None
+
+
+def feedback_text(topic: str, text: str) -> str:
+    """The request as the feedback sheet writes it: the question, its subject
+    named in front where the question does not name it."""
+    topic, text = _clean(topic), _clean(text)
+    if not topic or topic.lower() in text.lower() or text.startswith('"'):
+        return text[:1].upper() + text[1:]
+    return f'{topic}: {text}'
+
+
+def email(project: str, names: list, corrections: list, questions: list) -> list:
+    """The message to the data provider, one paragraph per line, from the
+    review's own texts: corrections [(datasets, sentence)] as Changes Applied
+    holds them, questions [(number, datasets, request)] as the feedback sheet
+    holds them."""
+    out = [f'Subject: {project} datasets: corrections applied and open points', '',
+           'Dear [Name],', '',
+           f'We have reviewed {_overview(project, names)}. Below is what we corrected'
+           + (' and what we still need from you.' if questions else '.')]
+    if corrections:
+        out += ['', 'Corrections applied']
+        groups = collections.OrderedDict()
+        for datasets, sentence in corrections:
+            groups.setdefault(datasets or '\n'.join(names), []).append(sentence)
+        several = len(groups) > 1
+        for datasets, sentences in groups.items():
+            if several:
+                out += ['', datasets.replace('\n', '; ')]
+            out += [f'- {sentence}' for sentence in sentences]
+    if questions:
+        out += ['', 'Questions']
+        for number, datasets, text in questions:
+            where = f' ({datasets.replace(chr(10), "; ")})' if datasets else ''
+            out.append(f'{number}. {text}{where}')
+        out += ['', 'The same points are in the attached workbook (sheet "feedback"). Answers can '
+                    'go there or in a reply to this email.']
+    else:
+        out += ['', 'Nothing else is needed on your side; the datasets are ready to be finalised.']
     out += ['', 'Best regards,', '[Your name]']
     return out

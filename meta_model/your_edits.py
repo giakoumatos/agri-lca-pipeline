@@ -381,7 +381,10 @@ def protect(sheets: dict, entries: list) -> list:
                 if frame[e['column']].dtype != object:
                     frame[e['column']] = frame[e['column']].astype(object)
                 undone.append(f'{describe(e)}: {norm(frame.at[index, e["column"]])} -> {e["value"]}')
-                frame.at[index, e['column']] = _typed(e['value'])
+                value = _typed(e['value'])
+                if isinstance(value, pd.Timestamp) and isinstance(frame.at[index, e['column']], str):
+                    value = e['value']                # a date the cell held as text stays text
+                frame.at[index, e['column']] = value
         if drop:
             frame = frame.drop(index=drop).reset_index(drop=True)
         if add:

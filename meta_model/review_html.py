@@ -53,7 +53,7 @@ _TITLE_MARK = '__REVIEW_TITLE__'
 # Action_list and Changes Applied; Activities overview is hidden in it but is
 # the page's list of datasets.  The rest are read when an older review still
 # has them.  The other hidden sheets (_log, _register, ...) stay out.
-SHEETS = ('Verdict', 'Activities overview', 'Action_list', 'Review_vs_decisions',
+SHEETS = ('Verdict', 'Activities overview', 'feedback', 'Action_list', 'Review_vs_decisions',
           'Checklist status', 'Corrections', 'Changes Applied', 'Structure',
           'Naming_check', 'Emissions', 'Properties_check', 'Facts', 'Deleted',
           'All findings')
