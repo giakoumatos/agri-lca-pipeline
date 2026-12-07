@@ -7,15 +7,13 @@ The rules that hold for any project, any crop, any country:
   * the locked yield-line format
   * how an activityName is normalised (lowercase, comma-separated, single
     spaced) -- the only grounds on which a dataset is ever renamed
-  * which meta columns hold prose, which are expected constant, which are
-    expected empty
+  * which meta columns hold prose
 
-What each project fills those rules with -- its crop families, the segments
-each family's name carries, its region names, the ISIC code per family, the
-value of each constant column, the house wording of every prose column -- is
-NOT here. That is induced per project into meta_profile.py by
-build_meta_spec.py, because hardcoding it made the model usable on exactly one
-project and made every dataset of any other read as an unknown crop family.
+What each field must hold, and the wording a comment is built in, is the
+metadata standard (meta_standard.py), also the same for every project.  Only
+a project's name vocabulary -- its crop or animal families, the segments each
+family's name carries, its region names -- and its data entry person are
+induced per project into meta_profile.py by build_meta_spec.py.
 
 Author: Andreas Giakoumatos
 Last Updated: 2026-09-11
@@ -1117,11 +1115,15 @@ AXIS_VOCABULARIES = {
     'training_system':   ('single-cone', 'poli-cone', 'single cone', 'poli cone',
                           'full wind'),
     'grade':             ('fresh grade', 'processing grade'),
-    # Compass and area words name a region in any project.  Deliberately NOT
-    # including hill/plain/mountain: those are a LANDFORM axis (olive uses
-    # one), and labelling them 'region' would put "hill" where the region
-    # belongs in generated text.  A project's own region names (Andalusia,
-    # Murcia) are picked up by build_meta_spec's cross-family pass instead.
+    # The landform the crop grows on ("olive production, ..., hill, south";
+    # "apple production, conventional, hill region").  An axis of its own,
+    # not a region: labelling it 'region' would put "hill" where the region
+    # belongs in generated text.
+    'landform':          ('plain', 'hill', 'mountain', 'plain region', 'hill region',
+                          'mountain region'),
+    # Compass and area words name a region in any project.  A project's own
+    # region names (Andalusia, Murcia) are picked up by build_meta_spec's
+    # cross-family pass instead.
     'region':            ('north', 'south', 'east', 'west', 'centre', 'center',
                           'islands', 'north west', 'north east', 'south west',
                           'south east', 'north-west', 'north-east',
@@ -1134,7 +1136,7 @@ AXIS_VOCABULARIES = {
 # no controlled vocabulary (variety, appellation, landform) are unlabelled and
 # simply keep the position they already hold.
 AXIS_ORDER = ('production_system', 'water_regime', 'training_system',
-              'grade', 'region')
+              'grade', 'landform', 'region')
 
 # The spelling the nomenclature uses, for vocabularies that accept more than
 # one form of the same value.
@@ -1274,33 +1276,7 @@ def label_axis(values):
 
 
 # ── Column classification (universal) ────────────────────────────────────────
-# Which columns hold prose, which are structural.  The VALUES of the constant
-# columns are learned per project; only the fact that they are expected to be
-# constant across a project is universal.
-CONSTANT_CANDIDATES = (
-    'specialActivityType',
-    'technologyLevel',
-    'dataEntryBy_isActiveAuthor',
-    'dataGeneratorAndPublication_accessRestrictedTo',
-)
-
-# Structural ecoinvent fields this pipeline does not populate.  A project that
-# legitimately fills one is not wrong, so this is reported, never enforced.
-EMPTY_CANDIDATES = (
-    'synonyms',
-    'tags',
-    'dataEntryBy_personName',
-    'dataGeneratorAndPublication_dataPublishedIn',
-    'dataGeneratorAndPublication_pageNumbers',
-    'dataGeneratorAndPublication_personName',
-    'dataGeneratorAndPublication_publishedSourceId',
-    'modellingAndValidation_percent',
-    'fileAttributes_majorRelease',
-    'fileAttributes_minorRelease',
-    'fileAttributes_majorRevision',
-    'fileAttributes_minorRevision',
-)
-
+# The prose columns.  What every column must hold is meta_standard.FIELDS.
 TEMPLATE_COLUMNS = (
     'includedActivitiesStart',
     'includedActivitiesEnd',
@@ -1322,8 +1298,3 @@ OPTIONAL_COLUMNS = ('allocationComment',)
 RENAME_SHEETS = ('meta', 'review', 'exchanges', 'properties', 'parameters')
 # A link from another activity of the same file follows its target's rename.
 RENAME_COLUMNS = ('activityName', 'activityLink_activityName')
-
-# How sure the project has to be before a value counts as its standard: a
-# column is treated as constant, or an ISIC as the family's, when at least this
-# share of the datasets agree.  The minority then reads as the deviation.
-MAJORITY_SHARE = 0.75

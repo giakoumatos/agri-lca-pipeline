@@ -559,13 +559,8 @@ def is_livestock(sheets: dict) -> bool:
     meta = sheets.get('meta')
     if meta is None or meta.empty:
         return False
-    isic = ' '.join(_text(v) for v in meta.get('ISIC', pd.Series(dtype=object)))
-    if re.search(r'\b014\d', isic):
-        return True
-    if re.search(r'\b01[1-3]\d', isic):
-        return False
-    names = ' '.join(_text(v).lower() for v in meta.get('activityName', pd.Series(dtype=object)))
-    return any(re.search(rf'\b{w}\b', names) for w in LIVESTOCK_WORDS)
+    import meta_standard                       # the one rule: meta_standard.livestock
+    return any(meta_standard.livestock(row) for _, row in meta.iterrows())
 
 
 def derive_mandatory(known: dict, unit: str) -> dict:

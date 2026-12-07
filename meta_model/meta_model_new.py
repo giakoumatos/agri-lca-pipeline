@@ -19,26 +19,28 @@ What it does, per dataset:
      since the name is the dataset's identity and must not change in one sheet
      alone.  Formatting is the ONLY thing rewritten; an axis missing or a value
      never seen in this crop family is a naming call and is reported.
-  2. Checks every meta column against the project profile (meta_profile.py):
-     constant columns hold the project's value, always-empty columns are blank,
-     ISIC matches the crop family's, and the prose columns match one of the
-     house wordings induced for that family.
-  3. Fills a column that is missing or blank from the spec, where the spec
-     determines it.  A column the spec cannot derive is reported, never invented.
+  2. Checks every meta column against the metadata standard (meta_standard.py),
+     the same for every project: the fixed values and the ecoSpold
+     vocabularies, the data entry (the project's person, from its profile),
+     the publication and file attributes, the ISIC class of the crop or
+     animal, and what each comment must state.
+  3. Fills a comment that is empty in the standard wording for the kind of
+     dataset (annual crop, permanent crop, grassland, livestock), where the
+     dataset holds what it says.  A field it cannot build is reported, never
+     invented, and the coverage check reports any field no rule covered.
 
 Deterministic deviations are fixed; anything needing judgement (a changed
-figure, prose that diverges beyond its slots) is reported for a human -- once.
+figure, a value someone chose) is reported for a human -- once.
 A human answer is written into the dataset when it is applied -- one answer
 in the review window can serve every dataset with the same issue -- and kept
 per dataset in the project's review workbook, so a full run (which starts
 from the input) applies it again and a "keep" is not asked again (see
 REUSABLE_KINDS and answer_lasts).
 
-Nothing about crops, regions, ISIC codes or constant values is hardcoded. All
-of it is induced per project into meta_profile.py by build_meta_spec.py, so the
-model works on any project; run that builder once per project (or point it at a
-reviewed reference project whose style later projects should follow). Without a
-profile only the universal rules apply, and the model says so.
+A project profile (meta_profile.py, induced by build_meta_spec.py) holds only
+what really varies between projects: the vocabulary of its activity names and
+its data entry person.  Without one the standard still applies in full; the
+names are then checked by the universal naming rules alone.
 
 PIPELINE POSITION:
     run_pipeline.py runs this model in batch twice: first with --fresh,
@@ -98,6 +100,7 @@ import generate_metadata as gen
 import meta_facts
 import comment_checks                    # every comment read as a reviewer reads it
 import your_edits                        # your edits in the output workbooks win
+import meta_standard as standard         # the one metadata standard, every project
 
 
 PROFILES = dict(getattr(meta_profile, 'PROFILES', {}) or {}) if meta_profile else {}
@@ -244,118 +247,6 @@ def canonical_activity_name(name, families=None, project=None):
                             f'for this family')
 
     return canonical, problems
-
-
-# ── Template text ─────────────────────────────────────────────────────────────
-
-_SLOT_RE = re.compile(r'\{(\d+)\}')
-
-
-def _flatten(text) -> str:
-    """Whitespace-insensitive comparison form: every run becomes one space."""
-    return ' '.join(str(text).split())
-
-
-def match_one_template(value: str, template: str) -> dict | None:
-    """
-    Match a value against one template, returning its slot values or None.
-
-    Done by scanning rather than by regex.  A template holds many {n} slots and
-    a regex of `.*?` between fixed chunks backtracks catastrophically on prose
-    this long; walking the fixed chunks in order and taking the leftmost
-    occurrence of each is linear and cannot blow up.  A slot may be empty,
-    which is how a dataset that simply omits an optional phrase still matches.
-    """
-    text  = _flatten(value)
-    parts = _SLOT_RE.split(template)   # fixed, slot_no, fixed, slot_no, ...
-
-    slots: dict[str, str] = {}
-    position = 0
-    pending_slot: str | None = None
-
-    for index, part in enumerate(parts):
-        if index % 2:                                   # a slot number
-            pending_slot = 's' + part
-            continue
-
-        chunk = _flatten(part)
-        if not chunk:
-            continue
-
-        if pending_slot is None:                        # template opens with fixed text
-            if not text.startswith(chunk):
-                return None
-            position = len(chunk)
-            continue
-
-        found = text.find(chunk, position)
-        if found < 0:
-            return None
-        slots[pending_slot] = text[position:found].strip()
-        position = found + len(chunk)
-        pending_slot = None
-
-    if pending_slot is not None:                        # template ends with a slot
-        slots[pending_slot] = text[position:].strip()
-    elif position != len(text):                         # trailing text not in the template
-        return None
-
-    return slots
-
-
-def match_template(value: str, templates: list[str]) -> tuple[bool, dict]:
-    """Try each template for the column; return (matched, slot values)."""
-    for template in templates:
-        slots = match_one_template(value, template)
-        if slots is not None:
-            return True, slots
-    return False, {}
-
-
-def describe_divergence(value: str, templates: list[str]) -> str:
-    """
-    Say where the text departs from the house wording.
-
-    Far more use in a report than the template itself: it names the phrase the
-    house style expects at the point the dataset stops following it.
-    """
-    text  = _flatten(value)
-    best  = None
-    for template in templates:
-        parts    = _SLOT_RE.split(template)
-        position = 0
-        pending  = None
-        reached  = 0
-        problem  = None
-        for index, part in enumerate(parts):
-            if index % 2:
-                pending = part
-                continue
-            chunk = _flatten(part)
-            if not chunk:
-                continue
-            if pending is None:
-                if not text.startswith(chunk):
-                    problem = f'should open with: "{chunk[:90]}"'
-                    break
-                position = len(chunk)
-            else:
-                found = text.find(chunk, position)
-                if found < 0:
-                    problem = (f'after "...{text[max(0, position - 45):position][-45:]}" '
-                               f'the house wording continues "{chunk[:90]}" '
-                               f'but this dataset has "{text[position:position + 90]}"')
-                    break
-                position = found + len(chunk)
-                pending  = None
-            reached = position
-        if problem is None and pending is None and position != len(text):
-            problem = f'extra text not in the house wording: "{text[position:position + 90]}"'
-        if problem is None:
-            return ''                       # it actually matches
-        if best is None or reached > best[0]:
-            best = (reached, problem)
-    return best[1] if best else 'no house wording recorded for this crop family'
 
 
 # Canonical text form lives in the spec so the builder and the model agree.
@@ -524,8 +415,7 @@ def name_facts(row, families=None) -> dict:
 # axis can take -- the one the dataset's own prose implies first -- so the
 # decision is a pick from a list rather than free typing.
 
-_AT_PHRASE_RE   = re.compile(r',?\s*\b(?:at farm|at plant)\b', re.I)
-_REGION_WORD_RE = re.compile(r'\s*\bregion\b', re.I)
+_AT_PHRASE_RE = re.compile(r',?\s*\b(?:at farm|at plant)\b', re.I)
 
 # The axes every name must carry.  The training system is NOT one of them:
 # single-cone or poli-cone cannot be deduced from the crop, so it is only
@@ -596,9 +486,8 @@ def has_irrigation_exchange(row, exchanges=None) -> bool:
 
 
 def is_livestock_row(row) -> bool:
-    """A meta row of animal production (skill_checks.is_livestock)."""
-    import skill_checks
-    return skill_checks.is_livestock({'meta': pd.DataFrame([dict(row)])})
+    """A meta row of animal production (meta_standard.dataset_type)."""
+    return standard.dataset_type(row) == standard.LIVESTOCK
 
 
 def water_regime_of(row, exchanges=None) -> str:
@@ -1538,16 +1427,9 @@ def mechanical_name_repairs(row) -> tuple:
         name = _AT_PHRASE_RE.sub('', name)
         notes.append("dropped the v2 'at farm'/'at plant' phrase")
 
-    segments = spec.canonical_segments(name)
-    cleaned = []
-    for index, segment in enumerate(segments):
-        # "hill region" is an agro-zone, and the nomenclature writes the zone
-        # alone.  Only the axes are touched; the crop base keeps its words.
-        if index and _REGION_WORD_RE.search(segment):
-            segment = _REGION_WORD_RE.sub('', segment).strip()
-            notes.append("dropped the word 'region'")
-        cleaned.append(segment)
-    segments = [segment for segment in cleaned if segment]
+    # "hill region", "plain region", "mountain region" are kept as they are:
+    # ecoinvent's own names write them so (the Agroscope CH datasets).
+    segments = [segment for segment in spec.canonical_segments(name) if segment]
 
     # The geography belongs in the Geography field, never in the name.
     geography = str(row.get('geography') or '').strip()
@@ -1593,7 +1475,7 @@ def evidence_name(row, exchanges=None, add_production: bool = True) -> tuple:
     (name, reasons, notes): the activityName the evidence gives, why each
     change was made, and what the evidence disagrees on (for a reviewer).
 
-      - the v2 'at farm', the word 'region' and the geography come out;
+      - the v2 'at farm' and the geography come out;
       - "production" goes after the product (unless `add_production` is off);
       - the water regime follows the inventory: irrigated when it has an
         irrigation exchange, else rainfed (or the dry wording the name had)
@@ -1786,7 +1668,11 @@ _INPUT_CATEGORIES = (
     ('packaging',                r'\bpackaging\b'),
     ('machinery and buildings',  r'\bmachine\b|\bmachinery\b|\btractor\b|\bbuilding\b|\bshed\b'),
 )
-_ESTABLISHMENT_RE = re.compile(r'\bplanting\b|\bestablishing orchard\b|\bfor planting\b', re.I)
+# The establishment of an orchard inside the inventory ("fruit tree seedling,
+# for planting", "planting tree", "establishing orchard") -- not the planting
+# of an annual crop ("planting with starter fertiliser", "potato seed, for planting").
+_ESTABLISHMENT_RE = re.compile(r'\btree\b.*\bplanting\b|\bplanting trees?\b'
+                               r'|\bestablishing (?:an )?orchard\b', re.I)
 _SOIL_START_RE    = re.compile(r'\btillage\b|\bplough|\bharrow|\bsowing\b|\bsoil preparation\b', re.I)
 
 _PESTICIDES: set | None = None
@@ -1848,14 +1734,7 @@ def uses_pesticides(row, exchanges) -> bool:
     return any(name.lower() in known for name in names[group == 'ToEnvironment'] if name)
 
 
-def _join_words(items) -> str:
-    """'a, b and c' -- or 'a; b and c' when an item carries its own commas,
-    as field operations do ("tillage, harrowing, by tandem disk")."""
-    items = list(dict.fromkeys(i for i in items if i))
-    if len(items) <= 1:
-        return ''.join(items)
-    separator = '; ' if any(',' in i for i in items) else ', '
-    return separator.join(items[:-1]) + ' and ' + items[-1]
+_join_words = standard.join_words
 
 
 def exchange_contents(row, exchanges) -> dict:
@@ -1910,22 +1789,10 @@ def exchange_contents(row, exchanges) -> dict:
 
 
 def build_included_start(row, exchanges, facts: dict) -> str:
-    """includedActivitiesStart, from the exchanges (checklist rows 35-36)."""
+    """includedActivitiesStart, from the exchanges (checklist rows 35-36),
+    opened as the standard opens it for the kind of dataset."""
     info = exchange_contents(row, exchanges)
-    crop = facts.get('crop') or 'the crop'
-    if info['establishment']:
-        opening = ('This activity starts with the fruit tree seedling, planting a '
-                   'tree and establishing an orchard.')
-    elif info['soil_start']:
-        opening = f'This activity starts with soil preparation before sowing the {crop}.'
-    elif info['operations']:
-        opening = f'This activity starts with the first field operation for the {crop}.'
-    else:
-        # No field operation at all -- livestock, or an activity the inventory
-        # describes only through its inputs: the starting point is where
-        # those inputs are received.
-        opening = 'This activity starts with the reception of the inputs at the farm.'
-    sentences = [opening]
+    sentences = [standard.included_start(standard.dataset_type(row, exchanges), facts, info)]
     if info['inputs']:
         sentences.append(f'The input of {_join_words(info["inputs"])} is included.')
     if info['operations']:
@@ -1935,10 +1802,8 @@ def build_included_start(row, exchanges, facts: dict) -> str:
 
 def included_end_opening(row, exchanges, facts: dict) -> str:
     """The standard first sentence of includedActivitiesEnd."""
-    crop = facts.get('crop') or 'the crop'
-    if exchange_contents(row, exchanges)['operations']:
-        return f'This activity ends after the harvesting of the {crop}.'
-    return f'This activity ends with the delivery of the {crop} products at the farm gate.'
+    return standard.included_end(standard.dataset_type(row, exchanges), facts,
+                                 exchange_contents(row, exchanges))
 
 
 def build_included_end(row, exchanges, facts: dict, keep: str = '') -> str:
@@ -1953,91 +1818,13 @@ def build_included_end(row, exchanges, facts: dict, keep: str = '') -> str:
     keep = tidy_text(keep)
     if keep:
         return opening + ' ' + keep
-    return (opening + ' All activities after the farm gate, including transport, '
-            'processing, storage and use of the products, are not included.')
+    return opening + ' ' + standard.INCLUDED_END_EXCLUSION
 
 
-# ISIC Rev.4, division 01, for when neither this project's profile nor any
-# other project's gives the family a code.  Matched on whole words of the
-# activity's first segment (the crop or animal), specific classes first.
-_ISIC_REV4 = (
-    (r'grapes?|vine|wine', '0121:Growing of grapes'),
-    (r'oranges?|lemons?|mandarins?|clementines?|citrus|grapefruits?|limes?|citrons?|tangerines?',
-     '0123:Growing of citrus fruits'),
-    (r'olives?|oil palm|coconuts?', '0126:Growing of oleaginous fruits'),
-    (r'apples?|pears?|quinces?|peach(?:es)?|apricots?|cherr(?:y|ies)|plums?|nectarines?',
-     '0124:Growing of pome fruits and stone fruits'),
-    (r'almonds?|walnuts?|hazelnuts?|pistachios?|chestnuts?|strawberr(?:y|ies)|raspberr(?:y|ies)'
-     r'|blueberr(?:y|ies)|kiwis?|berr(?:y|ies)|figs?',
-     '0125:Growing of other tree and bush fruits and nuts'),
-    (r'bananas?|mangoes|mangos?|avocados?|pineapples?|papayas?|dates?',
-     '0122:Growing of tropical and subtropical fruits'),
-    (r'coffee|tea|cocoa|cacao', '0127:Growing of beverage crops'),
-    (r'rice', '0112:Growing of rice'),
-    (r'wheat|barley|maize|corn|oats?|rye|sorghum|millet|triticale|soybeans?|soya|rapeseed'
-     r'|sunflower|chickpeas?|lentils?|beans?|peas?|lupins?|faba',
-     '0111:Growing of cereals (except rice), leguminous crops and oil seeds'),
-    (r'potato(?:es)?|carrots?|onions?|tomato(?:es)?|lettuce|cabbages?|melons?|vegetables?'
-     r'|garlic|peppers?|artichokes?|spinach|zucchini|courgettes?|cucumbers?|beets?',
-     '0113:Growing of vegetables and melons, roots and tubers'),
-    (r'sugar ?cane', '0114:Growing of sugar cane'),
-    (r'tobacco', '0115:Growing of tobacco'),
-    (r'cotton|flax|hemp|jute', '0116:Growing of fibre crops'),
-    (r'cattle|cows?|dairy|beef|buffalo(?:es)?|calves|calf', '0141:Raising of cattle and buffaloes'),
-    (r'horses?', '0142:Raising of horses and other equines'),
-    (r'camels?', '0143:Raising of camels and camelids'),
-    (r'sheep|goats?|cashmere|wool|lambs?', '0144:Raising of sheep and goats'),
-    (r'pigs?|swine|hogs?', '0145:Raising of swine/pigs'),
-    (r'chickens?|poultry|broilers?|eggs?|turkeys?|ducks?', '0146:Raising of poultry'),
-    (r'seedlings?|nursery', '0130:Plant propagation'),
-)
-_ISIC_CODE_RE = re.compile(r'^\s*\d{4}\b')
-
-
-def isic_for(family: str, families: dict) -> str | None:
-    """
-    The ISIC code for a family: this project's profile, else any other
-    project's profile for the same family, else ISIC Rev.4 by what it grows
-    or raises.
-    """
-    code = (families.get(family) or {}).get('isic')
-    if code:
-        return code
-    for other in PROFILES.values():
-        code = ((other.get('families') or {}).get(family) or {}).get('isic')
-        if code:
-            return code
-    head = re.sub(r'\s+production$', '', str(family or '')).lower()
-    for pattern, code in _ISIC_REV4:
-        if re.search(rf'\b(?:{pattern})\b', head):
-            return code
-    return None
-
-
-def house_wording(column: str, families: dict, family: str) -> str:
-    """
-    The family's house wording for a column, when there is exactly one and it
-    needs no per-dataset value.  Then it IS the canonical text and can be
-    offered as it stands.
-    """
-    templates = (families.get(family) or {}).get('templates', {}).get(column) or []
-    if len(templates) == 1 and not _SLOT_RE.search(templates[0]):
-        return templates[0]
-    return ''
-
-
-def propose_text(column: str, row, families: dict, family: str) -> str:
-    """
-    The canonical text for one comment column, or '' when it cannot be built.
-
-    The same two routes every column gets: build it from the dataset's own
-    facts where the template needs values (region, dates, crop), else take
-    the family's house wording when that is a fixed string.
-    """
-    built = generate_column(column, row, families)
-    if built:
-        return built
-    return house_wording(column, families, family)
+def propose_text(column: str, row, families: dict, exchanges=None) -> str:
+    """The standard text for one empty comment column, or '' when the dataset
+    does not hold what it is built from."""
+    return generate_column(column, row, families, exchanges) or ''
 
 
 # ── Economic allocation (allocationComment) ──────────────────────────────────
@@ -2242,31 +2029,28 @@ def stated_factors_mismatch(text: str, shares: list) -> str:
             + ', '.join(f'{n} {f:.3f}' for _, n, f, _ in shares))
 
 
-def generate_column(column: str, row, families=None) -> str | None:
+def generate_column(column: str, row, families=None, exchanges=None) -> str | None:
     """
-    Build a missing prose column from generate_metadata's template.
+    Build an empty comment column in the standard wording (meta_standard).
 
-    Only where every input the template needs can be derived from the dataset
-    -- nothing is invented.  generalComment is deliberately NOT generated: its
-    template needs the yield, and the yield lives in the generalComment, so a
-    blank one cannot supply it.  That stays BLOCKING for a human.
+    Only where every fact the text states can be taken from the dataset --
+    its name, its dates, its exchanges, the provider's facts sheet -- nothing
+    is invented.  generalComment is deliberately NOT generated: a crop's
+    states the yield, a herd's the herd, and those are the provider's figures.
     """
     facts = name_facts(row, families)
     if not facts.get('crop'):
         return None
-
-    given = meta_facts.values(row)
+    kind = standard.dataset_type(row, exchanges)
+    given = meta_facts.values(row, exchanges)
+    geography = row.get('geography')
+    where = standard.place(facts, geography_label(geography), spec.country_name(geography))
 
     if column == 'geographyComment':
-        region = facts.get('region')
-        system = facts.get('production_system')
-        if not (region and system):
-            return None
-        return gen.generate_geography_comment(
-            crop_name=facts['crop'], production_system=system,
-            region=spec.region_phrase(region, spec.country_name(row.get('geography'))),
-            percent_national_production=meta_facts.whole(given.get('share_of_national_production')),
-            subzone_detail=given.get('region_detail'))
+        return standard.geography_comment(
+            kind, facts, where,
+            percent=meta_facts.whole(given.get('share_of_national_production')),
+            detail=given.get('region_detail')) or None
 
     if column == 'timePeriodComment':
         start, end = _year(row.get('startDate')), _year(row.get('endDate'))
@@ -2275,38 +2059,83 @@ def generate_column(column: str, row, families=None) -> str | None:
         # Seasons from the length of the period, not the calendar years it
         # touches (2021-08 to 2022-08 is one), and the averaging period the
         # generalComment states, so the two comments say the same.
-        return gen.generate_time_period_comment(
-            start_year=start, end_year=end, crop_name=facts['crop'],
-            field_collected=given.get('data_source') == 'field',
-            n_years=spec.agricultural_seasons(row.get('startDate'), row.get('endDate')),
+        return standard.time_period_comment(
+            kind, facts, start, end, source=given.get('data_source', ''),
+            seasons=spec.agricultural_seasons(row.get('startDate'), row.get('endDate')),
             average_years=spec.stated_average_years(row.get('generalComment')))
 
     if column == 'modellingAndValidation_samplingProcedure':
-        return gen.generate_sampling_procedure(
-            crop_name=facts['crop'],
-            production_system=facts.get('production_system'),
-            region=spec.region_phrase(facts.get('region'),
-                                      spec.country_name(row.get('geography'))),
-            data_source=given.get('data_source', ''),
-            start_year=_year(row.get('startDate')),
-            end_year=_year(row.get('endDate')),
-            n_farms=meta_facts.whole(given.get('farms_sampled')),
-            source_reference=given.get('data_source_reference'))
+        return standard.sampling_procedure(
+            kind, facts, where, data_source=given.get('data_source', ''),
+            start=_year(row.get('startDate')), end=_year(row.get('endDate')),
+            farms=meta_facts.whole(given.get('farms_sampled')),
+            reference=given.get('data_source_reference'))
+
+    if column == 'technologyComment':
+        contents = exchange_contents(row, exchanges)
+        return standard.technology_comment(
+            kind, facts, where, given.get('data_source', ''),
+            contents['operations'], [i for i in contents['inputs'] if i != 'other materials']) or None
 
     if column == spec.EXTRAPOLATIONS_COLUMN:
-        return extrapolations_text(row, None)
+        return extrapolations_text(row, exchanges) or None
 
     return None
 
 
+RESTATED_KIND = 'comment put in the standard wording'
+
+
+def restate_column(column: str, row, families=None, exchanges=None) -> str | None:
+    """
+    A comment written in a form of its own, in the standard wording: what its
+    sentences state (meta_standard.read_comment) in the standard sentences,
+    then every sentence the standard ones do not replace, word for word.  The
+    standard sentences take what the comment states first and the dataset's
+    own facts (its name, dates, facts sheet) for the rest.  None when the
+    comment is already in the standard form, nothing in it can be read, or
+    what it states disagrees with the dataset (its years with the dates).
+    """
+    read, kept = standard.read_comment(column, row.get(column))
+    facts = name_facts(row, families)
+    if not read or not facts.get('crop'):
+        return None
+    kind = standard.dataset_type(row, exchanges)
+    given = meta_facts.values(row, exchanges)
+    geography = row.get('geography')
+    where = standard.place(facts, geography_label(geography), spec.country_name(geography))
+    start, end = _year(row.get('startDate')), _year(row.get('endDate'))
+    stated = (int(read['start']), int(read['end'])) if 'start' in read else None
+    if stated and stated != (start, end):
+        return None            # the years disagree with the dates: review_period asks
+
+    if column == 'geographyComment':
+        built = standard.geography_comment(
+            kind, facts, standard.prose_place(read['place']),
+            percent=meta_facts.whole(given.get('share_of_national_production')),
+            about=read.get('about'))
+    elif column == 'timePeriodComment':
+        built = standard.time_period_comment(
+            kind, facts, start, end, source=given.get('data_source', ''),
+            seasons=spec.agricultural_seasons(row.get('startDate'), row.get('endDate')),
+            average_years=spec.stated_average_years(row.get('generalComment')))
+    elif column == 'modellingAndValidation_samplingProcedure':
+        built = standard.sampling_procedure(
+            kind, facts, where, data_source=read['source'],
+            start=stated and start, end=stated and end, farms=read.get('farms'),
+            average=False)
+    else:
+        return None
+    return ' '.join([built] + kept) if built else None
+
+
 def extrapolations_text(row, exchanges) -> str:
     """The extrapolations field from the facts sheet, followed by the locked
-    pesticide-emission sentence where the dataset uses pesticides."""
+    pesticide-emission sentence where a crop uses pesticides (OLCA-Pest is not
+    applied to livestock)."""
     stated = str(meta_facts.provided(row).get('extrapolations', '') or '').strip()
     parts = [stated.rstrip('.') + '.'] if stated else []
-    import skill_checks
-    if exchange_contents(row, exchanges)['has_pesticides'] and \
-            not skill_checks.is_livestock({'meta': pd.DataFrame([row])}):
+    if exchange_contents(row, exchanges)['has_pesticides'] and             standard.is_crop(standard.dataset_type(row, exchanges)):
         parts.append(spec.PESTICIDE_EMISSION_SENTENCE)
     return ' '.join(parts)
 
@@ -2391,9 +2220,10 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
     original = str(row.get('activityName', '') or '')
     settled = settled if settled is not None else {}
     original_cells = row.to_dict()
-    import skill_checks
-    # A herd states the herd, not a yield (livestock related checks, rows 2-5).
-    livestock = skill_checks.is_livestock({'meta': pd.DataFrame([row])})
+    # The kind of dataset the standard's wording and checks follow: a herd
+    # states the herd, not a yield (livestock related checks, rows 2-5).
+    dataset_kind = standard.dataset_type(row, exchanges)
+    livestock = dataset_kind == standard.LIVESTOCK
     # Whether the locked OLCA-Pest sentence is true of the dataset: it uses
     # plant protection products, and is a crop -- OLCA-Pest has no class for a
     # herd, and the pipeline does not apply it to one.
@@ -2485,52 +2315,39 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
         note('activityName', name_now, name_now, 'name and dataset text disagree', False,
              'INFO', '; '.join(disagreements) + '.')
 
-    family, _axes = parse_activity_name(original)
 
-    # 2. constant columns -----------------------------------------------------
-    for column, expected in (profile.get('constants') or {}).items():
-        if column not in row.index:
-            continue
-        found = row[column]
-        # Compared case-sensitively: 'current' is not the canonical 'Current',
-        # and the capitalisation is part of what the constant specifies.
-        same = (str(found).strip() == str(expected).strip())
-        if _blank(found):
-            note(column, found, expected, 'missing', apply_fixes)
-            if apply_fixes:
-                row[column] = expected
-        elif not same:
-            note(column, found, expected, 'unexpected value', apply_fixes)
-            if apply_fixes:
-                row[column] = expected
+    # 2. the fixed values, the data entry, the publication, the file
+    # attributes: one standard for every project (meta_standard), the data
+    # entry person the project's own (its profile).
+    for item in standard.admin_findings(row, profile.get('data_entry')):
+        column = item['column']
+        fix = apply_fixes and item['apply']
+        note(column, '(empty)' if _blank(item['found']) else item['found'], item['expected'],
+             item['kind'], fix, item['severity'], item['detail'], '', item['expected'])
+        if fix:
+            _set_cell_value(row, column, item['expected'])
 
-    # 3. columns that must be empty -------------------------------------------
-    for column in (profile.get('always_empty') or ()):
-        if column in row.index and not _blank(row[column]):
-            note(column, row[column], '', 'should be empty')
-
-    # 4. ISIC, keyed on the crop family ---------------------------------------
-    # This project's profile is the standard and is enforced.  Where it has no
-    # code, another project's profile or ISIC Rev.4 fills a blank or a code
-    # that is not four digits (checklist rows 45-46) -- but never overrides a
-    # valid code someone chose, since the table is coarser than a person.
-    if family and 'ISIC' in row.index:
-        expected = (families.get(family) or {}).get('isic')
-        found    = row['ISIC']
-        if expected and str(found).strip() != expected:
-            kind = 'missing' if _blank(found) else 'unexpected value'
-            note('ISIC', found, expected, kind, apply_fixes)
+    # 4. ISIC, from the crop or animal (checklist rows 45-46) ----------------
+    # A blank, a code that is not four digits, or the standard class written
+    # another way is set; a different valid class is a choice someone made,
+    # so it is reported, never overwritten -- the table is coarser than a
+    # person.
+    if 'ISIC' in row.index:
+        derived = standard.isic(row, dataset_kind)
+        found = row['ISIC']
+        code = standard.ISIC_CODE_RE.match(str(found)) if not _blank(found) else None
+        if derived and (code is None or (code.group(1) == derived[:4]
+                                         and str(found).strip() != derived)):
+            kind = ('missing' if _blank(found) else
+                    'not a 4-digit ISIC code' if code is None else 'unexpected value')
+            note('ISIC', found, derived, kind, apply_fixes, 'WARNING',
+                 f'ISIC Rev.4 for {standard.crop_or_animal(row)!r}.', '45-46 (Checks)', derived)
             if apply_fixes:
-                row['ISIC'] = expected
-        elif not expected and (_blank(found) or not _ISIC_CODE_RE.match(str(found))):
-            derived = isic_for(family, families)
-            if derived:
-                note('ISIC', found, derived,
-                     'missing' if _blank(found) else 'not a 4-digit ISIC code',
-                     apply_fixes, 'WARNING', f'ISIC Rev.4 for {family!r}.',
-                     '45-46 (Checks)', derived)
-                if apply_fixes:
-                    row['ISIC'] = derived
+                row['ISIC'] = derived
+        elif derived and code.group(1) != derived[:4]:
+            note('ISIC', found, derived, 'ISIC differs from the class of the crop or animal',
+                 False, 'INFO', f'ISIC Rev.4 gives {derived} for {standard.crop_or_animal(row)!r}; '
+                 f'keep {str(found).strip()} if it is meant.', '45-46 (Checks)', derived)
 
     # 5. free columns: presence only ------------------------------------------
     for column in spec.FREE_COLUMNS:
@@ -2557,12 +2374,10 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
         facts = name_facts(row, families)
         duplicated = bool(start) and start == end
         opens_start = spec.included_start_status(start)[0] in ('ok', 'reformat')
-        # The family's reviewed house wording is the standard where it has
-        # one; the exchanges are what a field is built from where it has none.
-        start_text = (house_wording(start_col, families, family)
-                      or build_included_start(row, exchanges, facts))
-        end_text = (house_wording(end_col, families, family)
-                    or build_included_end(row, exchanges, facts))
+        # Built from the exchanges, in the standard wording for the kind of
+        # dataset.
+        start_text = build_included_start(row, exchanges, facts)
+        end_text = build_included_end(row, exchanges, facts)
         rebuild = []
         if not start or (duplicated and not opens_start):
             rebuild.append((start_col, start_text,
@@ -2577,15 +2392,15 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             # harvest") gets the standard opening -- once: a built opening an
             # earlier run put in front of it is taken out again.  Only a text
             # with no end sentence of its own is put behind a built opening.
-            standard = bool(re.match(r'\s*This activity ends?\b', end))
+            opens_standard = bool(re.match(r'\s*This activity ends?\b', end))
             own_end = ''
-            if not standard or spec.end_sentence_count(end) > 1:
+            if not opens_standard or spec.end_sentence_count(end) > 1:
                 built_opening = (spec.split_sentences(build_included_end(row, exchanges, facts))
                                  or [''])[0]
                 own_end = spec.included_end_reformat(end, built_opening)
             if own_end and own_end != end:
                 rebuild.append((end_col, own_end, 'includedActivitiesEnd opening not standard'))
-            elif not own_end and not standard:
+            elif not own_end and not opens_standard:
                 # The dataset's own end text is kept -- it says what is left
                 # out -- behind the standard opening the field must start with.
                 rebuild.append((end_col, build_included_end(row, exchanges, facts, keep=end),
@@ -2619,12 +2434,10 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
         if apply_fixes:
             _set_cell_value(row, extrapolations, built)
 
-    # 6. templated text -------------------------------------------------------
-    family_templates = (families.get(family) or {}).get('templates', {})
+    # 6. the comments -----------------------------------------------------------
     for column in spec.TEMPLATE_COLUMNS:
         if column not in row.index:
             continue
-        templates = family_templates.get(column) or []
         found     = row[column]
 
         if _blank(found):
@@ -2660,16 +2473,16 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                 continue
             if column in spec.OPTIONAL_COLUMNS:
                 continue
-            # Built from this dataset's own facts, or from the family's house
-            # wording -- there is exactly one candidate and nothing existing
-            # to lose, so it is filled in outright rather than queued for a
-            # decision that is not really a decision.
-            proposal = propose_text(column, row, families, family)
+            # Built in the standard wording from this dataset's own facts --
+            # there is exactly one candidate and nothing existing to lose, so
+            # it is filled in outright rather than queued for a decision that
+            # is not really a decision.
+            proposal = propose_text(column, row, families, exchanges)
             if proposal:
                 note(column, '(empty)', proposal, 'empty -- value filled in',
                      apply_fixes, 'WARNING' if apply_fixes else 'ACCEPTABLE_FOR_NOW',
-                     'Built from this dataset\'s own facts, or from the house wording '
-                     'for its crop family.', '28-59 (Checks)', proposal)
+                     'Built in the standard wording from what this dataset states.',
+                     '28-59 (Checks)', proposal)
                 if apply_fixes:
                     row[column] = proposal
             else:
@@ -2850,9 +2663,9 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                      '28-59 (Checks)')
             elif start_status == 'nonstandard':
                 built = build_included_start(row, exchanges, name_facts(row, families))
-                standard = spec.standard_included_start(
+                reordered = spec.standard_included_start(
                     canonical_text, spec.split_sentences(built)[0] if built else '')
-                note(column, canonical_text, standard,
+                note(column, canonical_text, reordered,
                      'includedActivitiesStart opening not standard', apply_fixes,
                      'WARNING' if apply_fixes else 'BLOCKING',
                      'Must open "This activity starts with ..." or "... starts after ...". '
@@ -2860,32 +2673,30 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
                      'that form (or, with none, one built from the exchanges is put first); '
                      'every other sentence is kept. Set apply = no in Corrections to keep '
                      'the original.',
-                     '28-59 (Checks)', standard)
+                     '28-59 (Checks)', reordered)
                 if apply_fixes:
-                    _set_cell_value(row, column, standard)
-                    canonical_text = standard
+                    _set_cell_value(row, column, reordered)
+                    canonical_text = reordered
 
-        if not templates:
-            continue
-        # The crops' extrapolations open with the OLCA-Pest sentence, which a
-        # herd does not have (OLCA-Pest is not applied to livestock).
-        if livestock and column == spec.EXTRAPOLATIONS_COLUMN:
-            continue
 
-        matched, _ = match_template(canonical_text, templates)
-        if not matched:
-            # Same treatment as the yield line: where the canonical text can
-            # be built, offer it instead of only pointing at the difference.
-            proposal = propose_text(column, row, families, family)
-            note(column, found, describe_divergence(canonical_text, templates),
-                 'does not match the house wording', False,
-                 'ACCEPTABLE_FOR_NOW' if proposal else 'WARNING',
-                 'The house wording for this crop family is proposed -- check it '
-                 'before taking it, since your text may say more than the template.'
-                 if proposal else
-                 'No canonical text can be built for this column, so this one is '
-                 'for you to reword.',
-                 '28-59 (Checks)', proposal)
+    # 6b. a comment written in a form of its own, put into the standard
+    # wording: what it states goes into the standard sentences, every other
+    # sentence is kept word for word.  apply = no in Corrections keeps the
+    # comment as it was.
+    for column in standard.READ_FORMS:
+        if column not in row.index or _blank(row[column]) or _fix_rejected(
+                f'{project}||{dataset}{activity_part}|{column}|{RESTATED_KIND}'):
+            continue
+        current = tidy_text(row[column])
+        restated = restate_column(column, row, families, exchanges)
+        if restated and restated != current:
+            note(column, current, restated, RESTATED_KIND, apply_fixes,
+                 'WARNING' if apply_fixes else 'ACCEPTABLE_FOR_NOW',
+                 'What the comment states, in the standard wording; every sentence the '
+                 'standard ones do not replace is kept as it was. Set apply = no in '
+                 'Corrections to keep the comment as it was.', '28-59 (Checks)', restated)
+            if apply_fixes:
+                _set_cell_value(row, column, restated)
 
     # 7. allocation factors stated vs computed -------------------------------
     # The review skill: the factor an allocationComment states must be the one
@@ -2982,7 +2793,7 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             meta_column = checks.META_FIELD_MAP.get(hotspot_column, hotspot_column)
             if meta_column in spec.TEMPLATE_COLUMNS:
                 continue
-            built = propose_text(meta_column, row, families, family)
+            built = propose_text(meta_column, row, families, exchanges)
             if built:
                 proposal = built
                 hotspot_column = meta_column
@@ -3053,6 +2864,13 @@ def process_meta_row(row: pd.Series, dataset: str, apply_fixes: bool,
             hotspot['issue'], False, hotspot['severity'],
             hotspot.get('note', ''), hotspot.get('checklist_row', ''), project,
             proposal, options))
+
+    # 9. coverage: every field has a rule, and none is left empty unnoticed --
+    # a field missing from the sheet, a column the standard does not know, and
+    # a field that must hold a value but is empty with nothing said about it.
+    reported = {checks.META_FIELD_MAP.get(f.column, f.column) for f in findings}
+    for column, found_value, expected, kind, severity, detail in standard.coverage(row, reported):
+        note(column, found_value, expected, kind, False, severity, detail, '28-59 (Checks)')
 
     return row, findings, renamed_to
 
@@ -6742,9 +6560,9 @@ def main() -> int:
         print(f"    {name:<38} {len(paths):>4} dataset(s)   {known}")
     unprofiled = [name for name in selection if not profile_for(name)]
     if unprofiled:
-        print("  NOTE: only the universal rules apply to the unprofiled project(s).")
-        print(f"        Profile one with: build_meta_spec.py --project "
-              f"\"{unprofiled[0]}\" --write")
+        print("  NOTE: the metadata standard applies to every project; a profile adds only")
+        print("        the vocabulary of the names and the data entry person. Profile one with:")
+        print(f"        build_meta_spec.py --project \"{unprofiled[0]}\" --write")
 
     # --commit saves what you reviewed, so there has to be something reviewed.
     # Without this, a first --commit on a project with no corrections sheet

@@ -199,24 +199,21 @@ def generate_geography_comment(
     percent_national_production=None, subzone_detail=None,
 ):
     """
-    FIXED STRUCTURE - always the same three-sentence shape. Missing detail
-    is handled by a neutral fallback phrase, not a different sentence
-    structure, so every geographyComment has the same shape.
+    The area the data represent, and -- where the provider names it -- the
+    narrower area the field-operation data refer to.  Nothing else: where the
+    fertiliser or fuel data come from is the provider's to say, so no sentence
+    claims it for them.  The pipeline writes this comment through
+    meta_standard.geography_comment, which has the same wording.
     """
     percent_clause = (f" ({percent_national_production}% of national production considered)"
                       if percent_national_production else "")
-    # Where no narrower area is named, the region itself is the answer -- the
-    # datasets say "refer to the plains of southern Italy", naming an area,
-    # not "the wider production area for this crop", which names nothing.
-    subzone_text = subzone_detail or region
-
-    return (
-        f"Data on {production_system} {crop_name} cultivation are representative of "
-        f"{region}{percent_clause}. "
-        f"Data on fertilisers (based on nitrogen, phosphorus and potassium) refer to the "
-        f"national average. Data on fuel, lubricating oil, anti-cryptogamics, herbicides and "
-        f"applied technologies refer to {subzone_text}."
-    )
+    system = f"{production_system} " if production_system else ""
+    text = (f"Data on {system}{crop_name} cultivation are representative of "
+            f"{region}{percent_clause}.")
+    if subzone_detail:
+        text += (f" Data on fuel, lubricating oil, anti-cryptogamics, herbicides and "
+                 f"applied technologies refer to {str(subzone_detail).strip().rstrip('.')}.")
+    return text
 
 
 _NUMBER_WORDS = {
@@ -252,6 +249,9 @@ def generate_time_period_comment(start_year, end_year, field_collected=False, cr
             if start_year != end_year else
             f"The statistical analysis is conducted over one agricultural season ({start_year})"
         ) + ", so as to consider the values of a full crop cycle."
+    if field_collected and seasons == 1:
+        when = f"in {start_year}" if start_year == end_year else f"between {start_year} and {end_year}"
+        return f"Data were collected in the field {when}, over one agricultural season."
     if field_collected:
         n = n_years or (end_year - start_year + 1)
         return (
@@ -272,50 +272,6 @@ SAMPLING_SOURCES = {
     "statistical": "statistical sources",
     "literature":  "literature data",
 }
-
-
-def generate_sampling_procedure(
-    crop_name, production_system=None, region=None, data_source=None,
-    start_year=None, end_year=None, n_farms=None, source_reference=None,
-):
-    """
-    FIXED STRUCTURE - how the data behind the dataset were obtained, and over
-    what period.
-
-    Says only what can be established from the dataset itself: the crop and
-    cultivation system from the activity name, the region where the name
-    carries one, the kind of source from the technology comment, and the
-    period from the validity dates. A missing input drops its clause rather
-    than being guessed at, exactly as in the other generators here, because
-    this text is proposed for a human to confirm - not asserted.
-    """
-    sentences = []
-    system = f"{production_system} " if production_system else ""
-    where = f" in {region}" if region else ""
-    source = SAMPLING_SOURCES.get(data_source, data_source)
-
-    if source:
-        sentences.append(
-            f"Data on {system}{crop_name} cultivation{where} are based on {source}."
-        )
-    else:
-        sentences.append(
-            f"Data on {system}{crop_name} cultivation{where} are based on the sources "
-            f"named in the technology comment."
-        )
-
-    if n_farms:
-        sentences.append(f"The sample comprises {n_farms} farms.")
-    if source_reference:
-        sentences.append(f"Source: {str(source_reference).strip().rstrip('.')}.")
-
-    if start_year and end_year:
-        sentences.append(
-            f"The data cover the period {start_year} - {end_year} and represent an "
-            f"average over that period."
-        )
-
-    return " ".join(sentences)
 
 
 PROVIDER_REPORTED = 'reported by the data provider'

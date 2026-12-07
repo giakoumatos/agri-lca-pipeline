@@ -1,8 +1,9 @@
 """
 Meta Profile Builder  (maintenance script -- NOT part of the pipeline)
 
-Induces meta_profile.py: everything about a project's `meta` sheet that the
-universal rules in meta_spec.py cannot know by themselves.
+Induces meta_profile.py: the little about a project's `meta` sheet that the
+metadata standard (meta_standard.py) cannot know by itself, because it really
+varies between projects.
 
     python meta_model/build_meta_spec.py                 # preview
     python meta_model/build_meta_spec.py --write         # write it
@@ -10,36 +11,26 @@ universal rules in meta_spec.py cannot know by themselves.
 
 What is induced, per project:
 
-  * its crop families, taken from the first segment of each activityName --
-    no list of crops is hardcoded anywhere, so a project of tomatoes and
-    sunflowers profiles exactly as well as one of grapes and olives;
+  * its crop or animal families, taken from the first segment of each
+    activityName -- no list of crops is hardcoded anywhere;
   * for each family, how many segments its names carry, whether the last one
     is optional (present on some datasets, absent on others -- typically a
     region, absent on the national average), and the vocabulary observed at
     each position;
-  * the ISIC code each family uses;
-  * the value of each column that is constant across the project;
-  * which columns are empty throughout;
-  * the house wording of every prose column.
+  * the project's region names;
+  * its data entry: the person who enters the data and whether they are the
+    active author, where most of its datasets agree.
 
-Wording and values are taken by MAJORITY, not by first sight: where most of a
-family says "0121:Growing of grapes" and four say "0121: Growing of Grapes",
-the majority is the standard and the rest are the deviation. A wording only
-one dataset uses is not made a template at all -- a lone variant is not a
-standard, it is the thing worth looking at.
-
-The reference project should be one whose meta has been reviewed: whatever it
-contains becomes the standard later datasets are measured against.
+Everything else -- the fixed values, the ISIC classes, the wording of every
+comment -- is the standard's, the same for every project.
 
 Author: Andreas Giakoumatos
-Last Updated: 2026-09-11
+Last Updated: 2026-12-07
 """
 
 import os
-import re
 import sys
 import glob
-import difflib
 import argparse
 import collections
 
@@ -55,110 +46,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config_new_datasets import INPUT_PROJECT_FOLDER, BASE_DIR
 import meta_spec as spec
+from meta_standard import _PLACEHOLDER as PLACEHOLDER_RE
 
 PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'meta_profile.py')
-
-# Values at least this similar are treated as the same wording.  Kept high on
-# purpose: merging genuinely different phrasings ("the reference technology IS
-# evaluated" / "WAS evaluated using literature data") into one template would
-# turn their difference into a slot and accept anything in its place.
-_CLUSTER_THRESHOLD = 0.90
-
-# How many datasets must share a wording before it counts as house style.
-_MIN_CLUSTER_SUPPORT = 2
-
-# An induced template must keep at least this share of its tokens fixed,
-# otherwise the cluster was too loose to describe a house style.
-_MIN_FIXED_SHARE = 0.45
 
 # An axis is treated as an open identifier rather than a controlled vocabulary
 # when at least this share of the family's datasets carry a distinct value.
 _OPEN_AXIS_SHARE = 0.5
 
-
-# ── Text template induction ───────────────────────────────────────────────────
-
-def _tokens(text: str) -> list:
-    return re.findall(r'\S+', str(text))
-
-
-def cluster(values: list) -> list:
-    """Greedily group values by similarity; each group becomes one template."""
-    groups: list = []
-    for value in values:
-        for group in groups:
-            if difflib.SequenceMatcher(None, group[0], value,
-                                       autojunk=False).ratio() >= _CLUSTER_THRESHOLD:
-                group.append(value)
-                break
-        else:
-            groups.append([value])
-    return groups
-
-
-def induce(values: list) -> tuple:
-    """
-    Return (template, fixed_share) for a group of near-identical strings.
-
-    Tokens present in every value stay fixed; runs that differ collapse into a
-    single {n} slot.
-    """
-    token_lists = [_tokens(v) for v in values if str(v).strip()]
-    if not token_lists:
-        return '', 0.0
-
-    skeleton = token_lists[0]
-    keep = [True] * len(skeleton)
-    # A slot is needed not only where the skeleton's own tokens differ between
-    # members, but also wherever a member INSERTS text the skeleton does not
-    # have -- a comment naming the grape variety against one that does not.
-    # Without this the template has no slot there and can never match the
-    # longer wording.
-    gap = [False] * (len(skeleton) + 1)
-
-    for other in token_lists[1:]:
-        matched = [False] * len(skeleton)
-        for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(
-                None, skeleton, other, autojunk=False).get_opcodes():
-            if tag == 'equal':
-                for i in range(i1, i2):
-                    matched[i] = True
-            elif tag == 'insert':
-                gap[i1] = True
-        keep = [k and m for k, m in zip(keep, matched)]
-
-    out, run = [], []
-    slot_no = 0
-
-    def flush_run():
-        if run:
-            out.append(' '.join(run))
-            run.clear()
-
-    def add_slot():
-        nonlocal slot_no
-        if out and out[-1].endswith('}'):
-            return
-        slot_no += 1
-        out.append('{%d}' % slot_no)
-
-    for index, token in enumerate(skeleton):
-        if gap[index]:
-            flush_run()
-            add_slot()
-        if keep[index]:
-            run.append(token)
-        else:
-            flush_run()
-            add_slot()
-    if gap[len(skeleton)]:
-        flush_run()
-        add_slot()
-    flush_run()
-
-    template    = ' '.join(out)
-    fixed_share = (sum(1 for k in keep if k) / len(keep)) if keep else 0.0
-    return template, fixed_share
+# How sure the project has to be before a value is its own: the data entry
+# person is the project's when at least this share of its datasets agree.
+MAJORITY_SHARE = 0.75
 
 
 # ── Reading the project ───────────────────────────────────────────────────────
@@ -263,67 +161,30 @@ def build(all_rows: list, by_family: dict) -> tuple:
     warnings = []
     frame = pd.DataFrame(all_rows)
 
-    # Columns constant across the project
-    constants = {}
-    for column in spec.CONSTANT_CANDIDATES:
+    # The data entry, where most datasets agree on it.  A placeholder
+    # ("[Current User]") is not a person.
+    data_entry = {}
+    for column, key in (('dataEntryBy_personName', 'person'),
+                        ('dataEntryBy_isActiveAuthor', 'active_author')):
         if column not in frame.columns:
             continue
-        value, share = majority_value(frame[column].tolist())
-        if value is not None and share >= spec.MAJORITY_SHARE:
-            constants[column] = value
+        values = [v for v in frame[column].tolist()
+                  if _clean(v) and not PLACEHOLDER_RE.match(_clean(v))]
+        value, share = majority_value(values)
+        if value is not None and share >= MAJORITY_SHARE:
+            data_entry[key] = value
         elif value is not None:
-            warnings.append(f'{column}: no value reaches {spec.MAJORITY_SHARE:.0%} '
-                            f'(most common {value!r} at {share:.0%}) -- not treated as constant')
-
-    # Columns empty throughout
-    always_empty = [c for c in spec.EMPTY_CANDIDATES
-                    if c in frame.columns and not any(_clean(v) for v in frame[c])]
+            warnings.append(f'{column}: no value reaches {MAJORITY_SHARE:.0%} '
+                            f"(most common {value!r} at {share:.0%}) -- not the project's")
 
     families = {}
     for family, entries in sorted(by_family.items()):
-        rows = [row for row, _ in entries]
-        family_frame = pd.DataFrame(rows)
         shape = induce_name_shape(entries)
         if shape['irregular']:
             warnings.append(f'{family}: activityNames with {shape["irregular"]} axes do not fit '
                             f'the {shape["fixed_segments"]}(+1) shape of the rest')
-
-        isic, isic_share = majority_value(family_frame.get('ISIC', pd.Series(dtype=str)).tolist())
-        if isic and isic_share < spec.MAJORITY_SHARE:
-            warnings.append(f'{family}: ISIC {isic!r} holds for only {isic_share:.0%} '
-                            f'of the family -- check before trusting it')
-            isic = None
-
-        templates = {}
-        for column in spec.TEMPLATE_COLUMNS:
-            if column not in family_frame.columns:
-                continue
-            values = [spec.canonical_column_text(column, v)
-                      for v in family_frame[column].dropna() if str(v).strip()]
-            if not values:
-                continue
-            column_templates = []
-            for group in cluster(values):
-                if len(group) < _MIN_CLUSTER_SUPPORT:
-                    warnings.append(f'{family} / {column}: 1 dataset uses a wording of its '
-                                    f'own -- not made a template, it will be reported')
-                    continue
-                template, fixed_share = induce(group)
-                if not template:
-                    continue
-                if fixed_share < _MIN_FIXED_SHARE:
-                    warnings.append(f'{family} / {column}: a cluster of {len(group)} value(s) '
-                                    f'kept only {fixed_share:.0%} of its tokens fixed -- '
-                                    f'not turned into a template')
-                    continue
-                column_templates.append(template)
-            if column_templates:
-                templates[column] = column_templates
-
         families[family] = {
             'datasets':  len(entries),
-            'isic':      isic,
-            'templates': templates,
             **{k: v for k, v in shape.items() if k != 'irregular'},
         }
 
@@ -345,8 +206,8 @@ def build(all_rows: list, by_family: dict) -> tuple:
                     if values and values <= regions:
                         info['axis_labels'][index] = 'region'
 
-    return {'constants': constants, 'always_empty': always_empty,
-            'families': families, 'regions': sorted(regions)}, warnings
+    return {'data_entry': data_entry, 'families': families,
+            'regions': sorted(regions)}, warnings
 
 
 def existing_profiles() -> dict:
@@ -369,39 +230,32 @@ def render(profiles: dict) -> str:
         '"""',
         'Meta profiles -- GENERATED, do not edit by hand.',
         '',
-        "Everything about each project's `meta` sheet that the universal rules in",
-        'meta_spec.py cannot know by themselves: its crop families, the shape and',
-        "vocabulary of each family's activityName, the ISIC code per family, the",
-        'constant column values, and the house wording of each prose column.',
+        'What really varies between projects, and so is not in the metadata',
+        "standard (meta_standard.py): the vocabulary of each project's activity",
+        'names -- its crop or animal families, the shape of their names, the',
+        'values seen on each axis, its regions -- and its data entry person.',
+        'Everything else (fixed values, ISIC, the wording of the comments) is',
+        "the standard's, the same for every project.",
         '',
         'Keyed by project, so one run can judge every project at once and',
         'profiling a new project leaves the others intact.',
         '',
-        'A {n} slot in a template is text the dataset supplies itself (crop noun,',
-        'cultivation system, region, yield); everything else is fixed house style.',
-        '',
         'Written by meta_model/build_meta_spec.py -- re-run it with',
-        '--write for a new project, or when a house style changes.',
+        "--write for a new project, or when a project's names change.",
         '"""',
         '',
         'PROFILES = {',
     ]
     for project, profile in sorted(profiles.items()):
+        entry = dict(sorted((profile.get('data_entry') or {}).items()))
         out.append(f'    {project!r}: {{')
         out.append(f'        {"datasets"!r}: {profile.get("datasets", 0)},')
-        out.append(f'        {"constants"!r}: {{')
-        for column, value in sorted((profile.get('constants') or {}).items()):
-            out.append(f'            {column!r}: {value!r},')
-        out.append('        },')
-        out.append(f'        {"always_empty"!r}: (')
-        for column in profile.get('always_empty') or ():
-            out.append(f'            {column!r},')
-        out.append('        ),')
+        out.append(f'        {"data_entry"!r}: {entry!r},')
         out.append(f'        {"regions"!r}: {tuple(profile.get("regions") or ())!r},')
         out.append(f'        {"families"!r}: {{')
         for family, info in sorted((profile.get('families') or {}).items()):
             out.append(f'            {family!r}: {{')
-            for field in ('datasets', 'isic', 'fixed_segments', 'optional_last',
+            for field in ('datasets', 'fixed_segments', 'optional_last',
                           'segment_counts', 'open_axes', 'axis_labels',
                           'optional_label', 'optional_vocabulary'):
                 out.append(f'                {field!r}: {info.get(field)!r},')
@@ -409,13 +263,6 @@ def render(profiles: dict) -> str:
             for values in info.get('vocabulary') or []:
                 out.append(f'                    {values!r},')
             out.append('                ],')
-            out.append(f'                {"templates"!r}: {{')
-            for column, items in sorted((info.get('templates') or {}).items()):
-                out.append(f'                    {column!r}: [')
-                for template in items:
-                    out.append(f'                        {template!r},')
-                out.append('                    ],')
-            out.append('                },')
             out.append('            },')
         out.append('        },')
         out.append('    },')
@@ -439,19 +286,15 @@ def main() -> int:
     if not all_rows:
         print("   No meta rows found.")
         return 1
-    print(f"   {n_files} dataset(s), {len(by_family)} crop family(ies).")
+    print(f"   {n_files} dataset(s), {len(by_family)} family(ies).")
 
     print("\n2. Inducing the profile...")
     profile, warnings = build(all_rows, by_family)
-    print(f"   constants   : {profile['constants']}")
-    print(f"   always empty: {len(profile['always_empty'])} column(s)")
-    n_templates = sum(len(v) for f in profile['families'].values()
-                      for v in f['templates'].values())
-    print(f"   families    : {len(profile['families'])}, {n_templates} template(s)")
+    print(f"   data entry  : {profile['data_entry'] or '(none agreed)'}")
+    print(f"   families    : {len(profile['families'])}")
     for family, info in sorted(profile['families'].items()):
         shape = f'{info["fixed_segments"]}{"(+1)" if info["optional_last"] else ""} axes'
-        print(f'     {family:<32} {info["datasets"]:>4} datasets  {shape:<10} '
-              f'ISIC={str(info["isic"])[:34]!r}')
+        print(f'     {family:<32} {info["datasets"]:>4} datasets  {shape}')
     for warning in warnings[:12]:
         print(f'   WARNING: {warning}')
     if len(warnings) > 12:

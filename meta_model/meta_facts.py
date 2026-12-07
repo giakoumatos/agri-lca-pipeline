@@ -41,7 +41,13 @@ _SOURCE_FIELDS = ('technologyComment', 'timePeriodComment',
                   'modellingAndValidation_samplingProcedure', 'generalComment')
 _SOURCE_PATTERNS = (
     ('field', re.compile(r'collected (?:on|in the) field|field (?:survey|data|measurements)'
-                         r'|farm(?:er)? (?:survey|interviews?)|questionnaire', re.I)),
+                         r'|farm(?:er)? (?:survey|interviews?)|questionnaire|\bprimary data\b'
+                         r'|collected (?:directly )?from \d+\s+(?:farms|farmers|herders|households)'
+                         r'|(?:farmers|herders|households) (?:were )?(?:surveyed|interviewed)'
+                         r'|\b(?:farm |field |online )?surveys? (?:conducted|carried out)\b'
+                         r'|\bbased on (?:farm |field |online )?surveys\b'
+                         r'|\bat (?:the )?(?:individual )?farm level\b',
+                         re.I)),
     ('statistical', re.compile(r'\bstatistic', re.I)),
     ('literature', re.compile(r'\bliterature\b', re.I)),
 )

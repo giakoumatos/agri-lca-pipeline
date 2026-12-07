@@ -27,9 +27,7 @@ import pandas as pd
 
 import input_outputs as io_rules
 import comment_checks as comments
-from skill_checks import MANDATORY_PROPERTIES as MANDATORY
 
-OWN_PRODUCTS = ('ReferenceProduct', 'ByProduct')
 
 # Open findings that are the review's own business, not the provider's.
 INTERNAL_KINDS = (
@@ -40,58 +38,6 @@ INTERNAL_KINDS = (
     'not a dataset -- skipped',
     'property equations do not hold',       # Master Data's own values: for its maintainers
     *comments.INTERNAL_KINDS,               # spelling and repeats: the reviewer's to settle
-)
-
-# Changes Applied, as the provider reads them: (words in the logged issue or
-# field, the sentence).  The first match wins; each sentence is said once.
-DONE = (
-    (('land occupation follows',),
-     'Land occupation, and the land transformations computed with it, now follow the yield each '
-     'dataset states.'),
-    (('land transformation added',),
-     'The missing land transformation was added, calculated as the ecoinvent review checklist '
-     'does: 10,000 m2 divided by the yield (for a perennial crop, by the yield over the years of '
-     'cultivation), from and to the land use occupied.'),
-    (("occupation comment's yield",),
-     'Yields read from the land occupation are back to the yield the occupation is computed with.'),
-    (('property formula variables',),
-     'Property formulas that used names defined nowhere (e.g. dry mass = WM - WWM) now have them '
-     'as the variable names of the properties they stand for (wet mass, water in wet mass, dry '
-     'mass).'),
-    (('drip irrigation', 'irrigation technique named'),
-     'The irrigation comments name the irrigation technique, and the water emissions follow '
-     'its efficiency.'),
-    (('applied without its emission', "project's emission model"),
-     'Missing nitrogen and phosphorus emissions were added, and those off the emission factors of '
-     'the other datasets corrected, with the factors the other datasets of the project use.'),
-    (('enteric methane',),
-     'The missing methane from the animals\' digestion was added, calculated from their feed '
-     'intake as the WFLDB guidelines do.'),
-    (('livestock water',),
-     'The water the animals use now has its water output: 17 % of it released to surface water, '
-     'the WFLDB default where no data are given (the other 83 % is consumed).'),
-    (('diesel follows',),
-     'The diesel of field operations whose amounts changed was recalculated with them.'),
-    (("crop's name replaced",),
-     "Other crops' names left in texts copied from other datasets were replaced by each "
-     "dataset's own crop."),
-    (('propert', 'ecoinvent defaults'),
-     'Properties of purchased inputs were completed and aligned with the ecoinvent Master Data.'),
-    (('allocation comment written',),
-     'The allocation comment was written from the amounts and prices of the products, with the '
-     'allocation factor of each.'),
-    (('eur2005',), 'Prices were converted to EUR2005.'),
-    (('zero',), 'Exchanges with a zero amount were removed.'),
-    (('air', 'placement', 'compartment'),
-     'Emissions were placed in the ecoinvent compartments.'),
-    (('geograph',), 'Geographies were set to their ecoinvent codes.'),
-    (('flow name', 'master data name', 'spelling', 'not in master data', 'product name'),
-     'Flow names were corrected to their ecoinvent Master Data names.'),
-    (('uncertainty', 'pedigree'),
-     'Uncertainty and pedigree scores were completed following the Data Quality Guideline.'),
-    (('yield', 'opening', 'normalisation', 'final stop', 'wording', 'empty --', 'sentence',
-      'comment', 'period', 'dates'),
-     'Metadata texts and exchange comments were harmonised to the standard wording.'),
 )
 
 
@@ -154,28 +100,6 @@ def _crop_of(name: str) -> str:
     """'grape' of 'grape production, chianti, ...'; the activity's first words."""
     first = str(name).split(',')[0].strip()
     return re.sub(r'\s+production$', '', first) or first
-
-
-def _which(datasets: list, names: list, shown: list | None = None) -> str:
-    """The datasets of a point: all of them, up to three by name, more counted
-    by crop ('5 of the 12 grape datasets') -- the review workbook lists each.
-    `shown`: every name a point can give, the activities of a workbook of
-    several among them (names, when none has several)."""
-    datasets = sorted(set(datasets))
-    total = len(names)
-    if total > 1 and set(names) <= set(datasets):
-        return ('both datasets' if total == 2 else f'all {total} datasets' if total > 4
-                else f'all {["", "", "", "three", "four"][total]} datasets')
-    if len(datasets) <= 3:
-        return '; '.join(datasets)
-    crops = collections.Counter(_crop_of(n) for n in (shown or names))
-    mine = collections.Counter(_crop_of(d) for d in datasets)
-    parts = []
-    for crop, n in sorted(mine.items(), key=lambda kv: (-kv[1], kv[0])):
-        of = max(crops.get(crop, n), n)
-        parts.append(f'all {of} {crop} datasets' if n == of and of > 1 else
-                     f'the {crop} dataset' if n == of else f'{n} of the {of} {crop} datasets')
-    return parts[0] if len(parts) == 1 else f'{len(datasets)} datasets: ' + '; '.join(parts)
 
 
 def _overview(project: str, names: list) -> str:
@@ -265,68 +189,6 @@ def _readable(note) -> str:
 
 
 # ── What was done ───────────────────────────────────────────────────────────
-
-def _done(history: pd.DataFrame, labels: dict, products: dict) -> list:
-    lines, said = [], set()
-    if history is None or history.empty:
-        return lines
-    rows = history.fillna('').astype(str)
-    # A logged rename to a bare number was an answer misread (a price taken
-    # for a name), undone since: not a correction to report.
-    rows = rows[~rows['after'].str.contains(r"renamed to '[\d.,\s]+'", regex=True)]
-
-    renamed = rows[(rows['field'] == 'activityName') & rows['after'].str.strip().ne('')]
-    if not renamed.empty:
-        names = sorted({labels.get(d, d) for d in renamed['dataset']})
-        lines.append('Activity names now follow the ecoinvent pattern, e.g. '
-                     + _join(names[:2]) + '.')
-        said.add('names')
-
-    # Own products renamed or given properties -- by an answer in the review
-    # or an edit in the split Excel -- told as the datasets now have them.
-    own = r'\[(?:ReferenceProduct|ByProduct)\]'
-    renamed_to, filled = set(), set()
-    for _, row in rows.iterrows():
-        after = row['after']
-        renamed_to |= set(re.findall(r'\[exchanges\] added: (.+?) ' + own, after))
-        renamed_to |= set(re.findall(r"renamed to '(.+?)'", after)) \
-            if row['field'].startswith('exchange:') else set()
-        filled |= set(re.findall(r'\[properties\] added: (.+?) ' + own, after))
-        if re.search('price missing|mandatory properties', row['issue']):
-            filled.add(row['field'].split(':', 1)[-1])
-    current = {n: props for d in products.values() for n, props in d.items()}
-    names = sorted(n for n in renamed_to if n in current)
-    if names:
-        lines.append(('The product is now named ' if len(names) == 1
-                      else 'The products are now named ') + _join(names) + '.')
-    for name in sorted(n for n in filled if n in current):
-        props, parts = current[name], []
-        if all(p in props for p in MANDATORY):
-            parts.append('its full set of properties')
-        if 'price' in props:
-            parts.append(f'a price of {props["price"]}')
-        if parts:
-            lines.append(f'"{name}" now has ' + ' and '.join(parts) + '.')
-
-    other = 0
-    for _, row in rows.iterrows():
-        text = f'{row["issue"]} {row["field"]}'.lower()
-        if 'activity name' in text or row['field'] == 'activityName' \
-                or 'split excel' in text or 'price missing' in text \
-                or 'mandatory properties' in text or 'could not be applied' in text \
-                or 'answer undone' in text:
-            continue
-        sentence = next((s for words, s in DONE if any(w in text for w in words)), None)
-        if sentence is None:
-            other += 1
-        elif sentence not in said:
-            said.add(sentence)
-            lines.append(sentence)
-    if other:
-        lines.append(f'{other} further {"correction" if other == 1 else "corrections"}, listed in '
-                     f'the review workbook.')
-    return lines
-
 
 # ── What is still needed ────────────────────────────────────────────────────
 
@@ -488,73 +350,6 @@ def _water(kind, f) -> str | None:
                 f'technique. We propose the water outputs that follow from the technique; please '
                 f'confirm, or tell us the irrigation efficiency you used.')
     return None
-
-
-def _formulas(actions: list) -> list:
-    """The undefined formula variables, one point per formula: [(text, datasets)]."""
-    grouped: dict = {}
-    for action in actions:
-        f = action['finding']
-        match = re.search(r'mathematicalRelation of (.+?) but is no', _clean(f.note))
-        owners = match.group(1) if match else ''
-        entry = grouped.setdefault((owners, tuple(sorted(action['datasets']))), [])
-        if _clean(f.found) not in entry:
-            entry.append(_clean(f.found))
-    out = []
-    for (owners, datasets), tokens in grouped.items():
-        # Where each formula is, as the note says it: '"soybean seed, for
-        # sowing"' (its exchange row), 'the dry mass property of "..."' (the
-        # properties sheet), 'the parameters sheet'; '; '-separated.
-        places = [p.strip() for p in owners.split('; ') if p.strip()]
-        places = [f'"{p}"' if '"' not in p and not p.startswith('the ') else p for p in places]
-        places = [p + ' (properties sheet)' if ' property of ' in p else p for p in places]
-        what = ('a formula of the dataset uses' if not places else
-                f'a formula in {places[0]} uses' if len(places) == 1 and places[0].endswith(' sheet') else
-                f'the formula of {_join(places, False)} uses' if len(places) == 1 else
-                f'the formulas of {_join(places, False)} use')
-        one = len(tokens) == 1
-        out.append((f'Formulas ({{where}}): {what} {_join(tokens)}, which {"is" if one else "are"} '
-                    f'not defined in the dataset, so the amount cannot be calculated. Please define '
-                    + ('it (as a parameter with its value), or write the value into the formula.'
-                       if one else 'them (as parameters with their values), or write the values '
-                                   'into the formula.'), list(datasets)))
-    return out
-
-
-def _citations(actions: list) -> list:
-    """The short-form citations of every dataset, one point: [(text, datasets)]."""
-    cited, datasets = [], []
-    for action in actions:
-        for c in re.findall(r"'([^']+)'", _clean(action['finding'].found)):
-            c = c.strip(' ()[];,')
-            if c.count('(') != c.count(')'):            # 'Ribaudo (2017', cut at its bracket
-                c = re.sub(r'\s*[()]\s*', ' ', c).strip()
-            if c and c not in cited:
-                cited.append(c)
-        datasets += [d for d in action['datasets'] if d not in datasets]
-    listed = (_join(cited) if len(cited) <= 6 else
-              ', '.join(f'"{c}"' for c in cited[:6]) + f' and {len(cited) - 6} more')
-    return [('Sources ({where}): some sources are cited only in short form'
-             + (f' ({listed})' if cited else '')
-             + '. Please send the full reference of each: author, title, publisher or journal, '
-               'year, and a URL or DOI.', datasets)]
-
-
-def _packaging(actions: list) -> list:
-    """The packaging of the fertilisers and pesticides, one point per set of
-    datasets: [(text, datasets)]."""
-    grouped: dict = {}
-    for action in actions:
-        what = 'pesticides' if 'pesticide' in _flow(action['finding'].column) else 'fertilisers'
-        grouped.setdefault(tuple(sorted(action['datasets'])), set()).add(what)
-    out = []
-    for datasets, whats in grouped.items():
-        what = ' and '.join(sorted(whats))
-        per = ' or '.join(w[:-1] for w in sorted(whats))
-        out.append((f'Packaging ({{where}}): the {what} applied come packaged, but the packaging is '
-                    f'not in the dataset. Please give the packaging material (kg per kg of {per} '
-                    f'applied).', list(datasets)))
-    return out
 
 
 _WATER_REGIME_RE = re.compile(r'the text says "(?P<said>[\w -]+)", but the inventory has (?P<has>an|no) '
@@ -836,121 +631,7 @@ def _request(action: dict) -> str | None:
     return f'{item} ({where}): {said}'
 
 
-def _requests(actions: list, names: list) -> list:
-    # The same request for several Action_list rows (one issue, different
-    # current texts) is asked once, for all their datasets together.
-    asked: dict = {}
-
-    def ask(text, datasets):
-        if text:
-            asked.setdefault(text, [])
-            asked[text] += [d for d in datasets if d not in asked[text]]
-    products = [a for a in actions if a['issue'] == 'product name not an ecoinvent product']
-    # A workbook of several activities: a point of one of them names it, not
-    # the workbook (Olive,TN's olive_datasets_TN_new holds four).
-    activities = collections.defaultdict(set)
-    for action in actions:
-        if len(action['datasets']) == 1 and _clean(action['finding'].activity):
-            activities[action['datasets'][0]].update(
-                action.get('activities') or [_clean(action['finding'].activity)])
-    several = {label for label, acts in activities.items() if len(acts) > 1 and label not in acts}
-    shown = [n for n in names if n not in several] + sorted(
-        {a for label in several for a in activities[label]})
-    actions = [{**a, 'datasets': a.get('activities') or [_clean(a['finding'].activity)]}
-               if len(a['datasets']) == 1 and a['datasets'][0] in several
-               and _clean(a['finding'].activity) else a for a in actions]
-    # Kinds asked together, at the place of their first row: one formula's
-    # variables, every dataset's short-form citations, the packaging.
-    together = {'formula uses an undefined variable': _formulas,
-                'Short-form citations': _citations,
-                io_rules.KIND_PACKAGING: _packaging}
-
-    def joined(action):
-        return next((k for k in together if action['issue'].startswith(k)), None)
-    rows = collections.defaultdict(list)
-    for action in actions:
-        if joined(action):
-            rows[joined(action)].append(action)
-    # The yield asked for once: its own point says the land needs it too.
-    no_yield = {d for a in actions if a['issue'] == 'yield line missing' for d in a['datasets']}
-    for action in actions:
-        if action in products:
-            continue
-        kind = joined(action)
-        if kind:
-            if action is rows[kind][0]:
-                for text, datasets in together[kind](rows[kind]):
-                    ask(text, datasets)
-            continue
-        if action['issue'] == io_rules.KIND_OCCUPATION \
-                and io_rules.LAND_NO_YIELD in _clean(action['finding'].note) \
-                and set(action['datasets']) <= no_yield:
-            continue
-        ask(_request(action), action['datasets'])
-    lines = [line.replace('{where}', _which(datasets, names, shown))
-             for line, datasets in asked.items()]
-    if products:
-        flows = [_flow(a['finding'].column) for a in products]
-        lines.append(f'Product names: {_join(flows)} '
-                     f'{"is not an existing ecoinvent product" if len(flows) == 1 else "are not existing ecoinvent products"}. '
-                     f'Please confirm they should be created as new products, or tell us which '
-                     f'existing product they correspond to.')
-    return lines
-
-
 # ── The message ─────────────────────────────────────────────────────────────
-
-def own_products(sheets: dict) -> dict:
-    """{product name: {property: 'amount unit'}} of a dataset's own products."""
-    exchanges, properties = sheets.get('exchanges'), sheets.get('properties')
-    if exchanges is None or 'group' not in exchanges.columns:
-        return {}
-    names = [_clean(n) for n in exchanges.loc[exchanges['group'].isin(OWN_PRODUCTS), 'name']]
-    found = {n: {} for n in names if n}
-    if properties is not None and {'name', 'propertyName'} <= set(properties.columns):
-        for _, p in properties.iterrows():
-            name = _clean(p.get('name'))
-            if name in found and _clean(p.get('amount')):
-                try:
-                    amount = f'{float(p.get("amount")):g}'
-                except (TypeError, ValueError):
-                    amount = _clean(p.get('amount'))
-                found[name][_clean(p.get('propertyName')).lower()] = \
-                    f'{amount} {_clean(p.get("unitName"))}'.strip()
-    return found
-
-
-def lines(project: str, actions: list, history: pd.DataFrame, labels: dict,
-          products: dict, done: list | None = None) -> list:
-    """The message, one paragraph per line, for the top of the Verdict sheet.
-
-    actions   the Action_list rows: {'issue', 'severity', 'datasets' (names),
-              'finding' (a member finding)}
-    history   the change log (Changes Applied)
-    labels    {dataset workbook: its name in the review}
-    products  {dataset workbook: own_products(...)}
-    done      the corrections to list, as Changes Applied groups them; without
-              it, read off the history
-    """
-    names = sorted(labels.values())
-    done = _done(history, labels, products) if done is None else done
-    needed = _requests(actions, names)
-    out = [f'Subject: {project} datasets: corrections applied and open points', '',
-           'Dear [Name],', '',
-           f'We have reviewed {_overview(project, names)}. Below is a summary '
-           + ('of what we corrected and what we still need from you.' if needed
-              else 'of what we corrected.')]
-    if done:
-        out += ['', 'Corrections applied'] + [f'- {line}' for line in done]
-    if needed:
-        out += ['', 'Still needed from you'] + [f'{i}. {line}' for i, line in enumerate(needed, 1)]
-        out += ['', 'The review workbook gives each point per dataset, with its figures. Once we '
-                    'have these points, we can finalise the datasets.']
-    else:
-        out += ['', 'Nothing further is needed from you: the datasets are ready to be finalised.']
-    out += ['', 'Best regards,', '[Your name]']
-    return out
-
 
 # ── The review's two sheets, and the email made of them ────────────────────
 # What the review shows a reader is what the email says: each open point one

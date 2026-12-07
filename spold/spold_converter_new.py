@@ -677,11 +677,12 @@ _ACT_TYPE_MAP = {
 
 # text → numeric reverse maps (reader returns text, XML needs numeric)
 _ACCESS_CODE = {'public': '0', 'licensees': '1', 'results only': '2', 'individuals': '3'}
+# The EcoSpold2 codes, as ecoinvent's own tools read them
+# (ecoinvent-tools/release/spold_to_dataframes.py); 0 is the schema default.
 _PUBLISHED_CODE = {
-    'data has been published entirely in':                                    '0',
-    'the data of some unit processes or subsystems are published':             '1',
-    'data as such not published elsewhere':                                    '2',
-    'data published in different form':                                        '3',
+    'data as such not published elsewhere':                         '0',
+    'the data of some unit processes or subsystems are published':  '1',
+    'data has been published entirely in':                          '2',
 }
 
 
@@ -1019,7 +1020,11 @@ def _build_spold(meta, exchanges: pd.DataFrame, review_df: pd.DataFrame,
     dgp_published = _PUBLISHED_CODE.get(published_raw.strip().lower(), published_raw)
     dgp_pages     = _safe(meta.get('dataGeneratorAndPublication_pageNumbers'))
     dgp_source    = _safe(meta.get('dataGeneratorAndPublication_publishedSourceId'))
-    maj_rel       = _safe(meta.get('fileAttributes_majorRelease'))
+    # Left blank with no published source: the data are not published, and
+    # the file says so rather than leaving it to the schema default.
+    if not published_raw and not dgp_source:
+        dgp_published = _PUBLISHED_CODE['data as such not published elsewhere']
+    maj_rel      = _safe(meta.get('fileAttributes_majorRelease'))
     min_rel       = _safe(meta.get('fileAttributes_minorRelease'))
     maj_rev       = _safe(meta.get('fileAttributes_majorRevision'))
     min_rev       = _safe(meta.get('fileAttributes_minorRevision'))

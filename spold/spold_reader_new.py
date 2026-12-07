@@ -60,11 +60,12 @@ _TL_MAP = {
 _ACCESS_MAP = {
     0: 'Public', 1: 'Licensees', 2: 'Results only', 3: 'Individuals',
 }
+# The EcoSpold2 codes, as ecoinvent's own tools read them
+# (ecoinvent-tools/release/spold_to_dataframes.py); 0 is the schema default.
 _PUBLISHED_MAP = {
-    0: 'Data has been published entirely in',
+    0: 'Data as such not published elsewhere',
     1: 'The data of some unit processes or subsystems are published',
-    2: 'Data as such not published elsewhere',
-    3: 'Data published in different form',
+    2: 'Data has been published entirely in',
 }
 
 # pyecospold groupStr → DataX group name

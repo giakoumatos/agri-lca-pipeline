@@ -234,9 +234,8 @@ def check_nomenclature(parsed):
     axis_text = ", ".join(segments[1:]).lower()
     base_lower = base.lower()
 
-    if re.search(r'\bregion\b', axis_text):
-        name_issues.append("uses the word 'region' near an altitude/agro-zone term "
-                           "(should be dropped, e.g. 'hill' not 'hill region')")
+    # "hill region", "plain region", "mountain region" are ecoinvent's own
+    # form (the Agroscope CH datasets), so the word 'region' is not an issue.
 
     # Mandatory production-system/water-regime axes are a PLANT CROP
     # convention (conventional/organic, irrigated/rainfed) and are only
